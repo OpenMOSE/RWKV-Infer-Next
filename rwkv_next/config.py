@@ -78,7 +78,8 @@ SCHEMA: list[Setting] = [
       "separate: `reasoning_content` field (OpenAI-compatible clients that understand reasoning); inline: <think>...</think> in content",
       choices=("separate", "inline")),
     S("SYSTEM_PROMPT", "text", "", "chat", "Default system prompt", "Added when a request has no system message"),
-    S("STOP", "str", "\\n\\nUser:", "chat", "Stop strings", "Comma separated, \\n escaped"),
+    S("STOP", "str", "auto", "chat", "Stop strings",
+      "Comma separated, \\n escaped. auto: \\n\\nUser: for RWKV-7 G1 models, none for models with their own chat format"),
     # ---- sampling defaults ----
     S("TEMPERATURE", "float", 1.0, "sampling", "temperature", "Used when a request does not set it"),
     S("TOP_P", "float", 0.5, "sampling", "top_p", ""),

@@ -38,11 +38,11 @@ def run(rank, world, a, port, out):
     h2 = m.forward_prefill(flat2, cu2, torch.tensor([2], device=dev), torch.tensor([False], device=dev))
     h = torch.cat([h[:2], h2])
     lg = m.logits(h)
-    snap = (m.wkv.clone(), m.att_shift.clone(), m.ffn_shift.clone())
+    snap = m.snapshot()
     if rank == 0:
         res["prefill"] = lg.float().cpu()
     for mode in ("eager", "graph"):
-        m.wkv.copy_(snap[0]); m.att_shift.copy_(snap[1]); m.ffn_shift.copy_(snap[2])
+        m.restore(snap)
         if mode == "graph":
             if a.compile:
                 m.compile([4])
@@ -63,6 +63,9 @@ def run(rank, world, a, port, out):
                 l, h = m.decode(t, 3)
             if rank == 0:
                 res[mode].append(l.float().cpu()); t = l.argmax(-1)
+    # every rank finishes its last collective before any rank exits: a rank that leaves with a graph replay still
+    # queued never completes its side of the all-reduce, and the other rank waits for it forever (seen on ROCm)
+    torch.cuda.synchronize(); T.barrier()
     if os.environ.get("TP_DEBUG"):
         print(rank, "loops done", flush=True)
     if rank == 0:

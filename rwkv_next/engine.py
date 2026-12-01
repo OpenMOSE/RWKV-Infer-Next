@@ -408,14 +408,14 @@ def rank_main(rank, world, cfg, chan_name, in_q, out_q, port):
     try:
         from . import tp as tpm
         from .channel import Channel
-        from .model import RWKV7TP
+        from .model import load_model
         from .sampler import Sampler
         devs = [int(x) for x in str(cfg.get("DEVICES") or "").split(",") if x.strip() != ""] or list(range(world))
         T = tpm.init(rank, world, port, devs[rank])
         dev = torch.device("cuda", devs[rank])
         keep8 = tuple(x for x in str(cfg.get("INT6_KEEP_INT8") or "").replace(" ", "").split(",") if x)
-        m = RWKV7TP.load(cfg["MODEL_PATH"], T, dev, quant=cfg["QUANT"], group_k=int(cfg["QUANT_GROUP_K"]),
-                         keep_int8=keep8, verbose=True)
+        m = load_model(cfg["MODEL_PATH"], T, dev, quant=cfg["QUANT"], group_k=int(cfg["QUANT_GROUP_K"]),
+                       keep_int8=keep8, verbose=True)
         S = int(cfg["MAX_BATCH"])
         m.alloc_slots(S)
         sizes = sorted({min(int(x), S) for x in str(cfg["GRAPH_BATCH_SIZES"]).split(",") if x.strip()})
@@ -423,7 +423,7 @@ def rank_main(rank, world, cfg, chan_name, in_q, out_q, port):
         from .mtp import parse_k_rules, k_for
         rules = parse_k_rules(cfg.get("MTP_K") or "0:0")
         from .drafter import find_sidecar
-        mtp_path = find_sidecar(cfg["MODEL_PATH"], cfg.get("MTP_PATH"))
+        mtp_path = find_sidecar(cfg["MODEL_PATH"], cfg.get("MTP_PATH")) if m.supports_mtp else None
         cfg = dict(cfg, MTP_PATH=mtp_path or "")
         if mtp_path:
             kmax = max([k for _, k in rules] + [1])
@@ -474,7 +474,7 @@ def rank_main(rank, world, cfg, chan_name, in_q, out_q, port):
                     "mtp": ((pool.base_model or os.path.basename(cfg["MTP_PATH"].rstrip("/"))) + f" ({os.path.basename(cfg['MTP_PATH'].rstrip('/'))})"
                             + (" [forced: trained for another model]" if pool.base_model and cfg.get("MODEL_LABEL")
                                and pool.base_model != cfg["MODEL_LABEL"] else "")) if pool is not None else None,
-                    "layers": m.L, "n_embd": m.C, "heads": m.H, "vocab": m.V, "graph_sizes": sizes,
+                    "arch": m.arch, "layers": m.L, "n_embd": m.C, "heads": m.H, "vocab": m.V, "graph_sizes": sizes,
                     "vram_gb": torch.cuda.memory_allocated(dev) / 1e9}
             sch = Scheduler(ex, chan, cfg, in_q, out_q, world - 1)
             out_q.put(("info", info))

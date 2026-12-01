@@ -25,13 +25,15 @@ Module map
 | `server.py` | FastAPI app, `EngineManager` (spawns and monitors the rank processes), stop strings, SSE | front |
 | `config.py` | settings schema, `.env` and environment precedence, `.env` writer | front |
 | `template.py` | Jinja chat template, rendered the way transformers renders it | front |
-| `parse.py` | splits model output into reasoning, content and tool calls (streaming and final) | front |
+| `parse.py` | splits model output into reasoning, content and tool calls (streaming and final): `StreamParser` (`<think>`), `HarmonyParser` (channels) | front |
 | `tokenizer.py`, `chat.py` | RWKV trie tokenizer; incremental UTF-8-safe detokenizer `Detok` | front |
+| `frontend.py` | `Frontend`: per running model, the tokenizer (trie or `tokenizer.json`), template, parser, stop token ids | front |
 | `engine.py` | `rank_main` process entry, `Executor` (model calls), `Scheduler` (rank 0), `worker_loop` | every rank |
 | `channel.py` | shared-memory command ring, rank 0 to workers | every rank |
 | `tp.py` | NCCL process group wrapper `TP` | every rank |
 | `model.py` | `RWKV7TP`: sharded and quantised RWKV-7, slot pool, decode/prefill/verify, CUDA graphs | every rank |
-| `weights.py` | lazy checkpoint access (`.pth`, `.safetensors`, HF folder) | every rank |
+| `model_cxa.py` | `CXA07TP`: cxa07X models (Llama blocks with an RWKV-7 time-mix), same interface as `RWKV7TP` (§2.9) | every rank |
+| `weights.py` | lazy checkpoint access (`.pth`, `.safetensors`, HF folder); `arch_of` picks the model class | every rank |
 | `sampler.py` | batched sampler with penalty table (`Sampler`) | rank 0 |
 | `spec.py` | `SpecGraphs`: one CUDA graph per speculative step; `sample_graph` | every rank |
 | `drafter.py` | `DraftPool`: per-slot MTP drafter state, sidecar discovery and guard | rank 0 |
@@ -355,6 +357,40 @@ that reason `Scheduler.run` and `worker_loop` both call it again in their own th
 
 The compiled layers call the GEMM and WKV kernels through `torch.library.triton_op` registrations (§3), so
 inductor emits the launches. The Python autotuner launch path does not appear in the graph.
+
+### 2.9 cxa07X models (`model_cxa.py`)
+
+`weights.arch_of(path)` returns `cxa07x` when `config.json`'s `model_type` contains `rwkv7x` (or the checkpoint
+has `layers.0.self_attn.receptance.weight`), and `model.load_model` then builds `CXA07TP` instead of `RWKV7TP`.
+`CXA07TP` subclasses `RWKV7TP` and reuses its slot handling, `compile`, `capture_decode` and `decode`; it replaces
+the layer, the loader, the state pool and the forward functions. The math is in the module docstring.
+
+| | RWKV-7 (`RWKV7TP`) | cxa07X (`CXA07TP`) |
+|---|---|---|
+| norms | LayerNorm (`ln0`, `ln1`, `ln2`, `ln_out`) | Llama RMSNorm (fp32 normalise, weight in bf16) |
+| time-mix inputs | `W_rkv` (3, C, Cl) | `W_r` (D, Hl·N) and `W_kv` (2, D, Hkl·N): GQA, `H / Hkv` query heads per key/value head |
+| after the projections | — | causal depthwise conv (length `Kc`) over time on r, k, v; RoPE on r, k at the row's position |
+| after the WKV kernel | group norm, `r_k` bonus, gate | gate and `out_scale` only |
+| second half | channel-mix `relu(W_k x)² W_v` with token shift | SwiGLU MLP: `W_gu` = gate and up in one (D, 2·Fl) matrix, `W_down` (Fl, D); no token shift |
+| state per slot | wkv, `att_shift`, `ffn_shift` | wkv, `att_shift`, `conv` (L, S, Kc−1, Hl·N + 2·Hkl·N) = the last pre-conv r\|k\|v rows, `pos` (1, S) |
+| TP constraint | `H % tp == 0`, `F % tp == 0` | `Hkv % tp == 0`, `F % tp == 0` (a rank's query heads use only its own key/value heads) |
+| MTP | yes | no (`supports_mtp = False`; `forward_verify` / `rollback` raise) |
+
+`RWKV7TP._pool()` lists the state tensors (each `(L, S, ...)`); `reset_slots`, `move_slots`, `snapshot` and
+`restore` loop over it, so graph capture and slot moves work for both classes. A zero state is a fresh row for
+both (the transformers implementation pads the conv and the token shift with zeros).
+
+Packed prefill: the conv and the token shift need each row's previous rows, which for the first rows of a chunk
+come from the slot's state. `CXA07TP._packed_index` computes, once per call, gather indices into
+`cat([chunk rows, old state rows])` for the shift, for each conv tap and for the new conv state; every layer
+reuses them. RoPE positions are `pos[slot] + t`, and `pos` advances by the chunk length (by 1 per decode step,
+inside the graph).
+
+Front side (`frontend.py`): a model folder with `tokenizer.json` and a `vocab_size` other than 65536 uses
+`HFTokenizer` / `HFDetok` instead of the trie tokenizer. `HFDetok` decodes each text segment between special
+tokens on its own, because the tokenizer drops the word-start marker at the start of a segment. The stop token ids
+come from `generation_config.json` / `config.json` (`eos_token_id`) and reach the engine as
+`params["stop_token_ids"]`. A template containing `<|channel|>` selects `HarmonyParser`.
 
 ---
 
@@ -864,7 +900,7 @@ All keys are `RWKV_<NAME>` (`config.SCHEMA`). "Restart" means the key reaches th
 | `THINKING_DEFAULT` | bool | false | | thinking when the request does not say |
 | `REASONING_FORMAT` | separate/inline | `separate` | | `reasoning_content` field, or `<think>` inline in content |
 | `SYSTEM_PROMPT` | text | `""` | | inserted when the request has no system message |
-| `STOP` | str | `\n\nUser:` | | default stop strings, comma separated, `\n` escaped |
+| `STOP` | str | `auto` | | default stop strings, comma separated, `\n` escaped. `auto`: `\n\nUser:` for RWKV-7 G1 models, none for models with their own chat format |
 | `TEMPERATURE` | float | 1.0 | | sampling default |
 | `TOP_P` | float | 0.5 | | sampling default (outside (0,1) = off) |
 | `TOP_K` | int | 0 | | 0 = off |
@@ -900,6 +936,7 @@ Environment variables outside the schema:
 |---|---|---|
 | `tools/test_wkv7.py` | 1 GPU | `kernels/wkv7.py` against an fp64 PyTorch reference loop (and rwkvfla if installed): plain T=1/4/300 with and without initial state, the `triton_op`/torch.compile path, varlen packed prefill with per-sequence states, in-place rollback replay of the first n[b] steps |
 | `tools/test_template.py --model <folder>` | CPU, transformers | (1) our Jinja render == `tokenizer.apply_chat_template` over system, multi-turn, thinking on/off, tools, tool calls with object/string arguments, tool results, content parts; (2) trie tokenizer ids == the model tokenizer's on every rendered prompt; (3) parser on reasoning/content/tool-call outputs, including streaming in small pieces |
+| `tools/test_cxa.py --ckpt <cxa07X folder> [--ref <folder>] [--quant] [--tp 2] [--compile]` | 1–2 GPUs, transformers | `CXA07TP` against the model's transformers implementation: packed prefill with two prompts in three chunks (1, 2, rest), then 24 greedy steps eager and through the CUDA graph, logits compared at every position |
 | `tools/test_tp.py --ckpt <.pth> --check` | 2 GPUs (+ `RWKV_REF_HARNESS` for the optional external reference) | prefill of 3 prompts (one in two chunks) then 24 greedy decode steps: TP1 graph vs TP1 eager, TP2 vs TP1, and TP1 vs the external reference when given: max \|Δlogit\| and argmax agreement. `--bench` gives decode ms/step per batch size |
 | `tools/test_spec_sampling.py` | 1 GPU (or CPU) | the spec graph's sampling without a model: penalties advanced position by position + committed (`penalize_positions` / `commit_counts`) vs the sequential `Sampler`, tokens and table; full-vocabulary Gumbel-max vs softmax with a min-p cut |
 | `tools/test_engine.py --ckpt <model> [--mtp <sidecar> --chat]` | 1 GPU | in-process scheduler (TP1, `chan=None`): random arrivals into a small pool (forces waiting, chunked prefill, moves, padding, aborts), greedy with no stop id. Each request is re-run alone and compared token by token. A divergence passes only if the solo top-2 margin at that token is < 0.5. With `--mtp` the batched run uses speculative decoding (graphs, or `--eager_spec`) and reports tokens per row-step |

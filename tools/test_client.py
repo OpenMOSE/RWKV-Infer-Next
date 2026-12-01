@@ -79,6 +79,7 @@ def assemble(chunks):
 
 
 TESTS = []
+ALWAYS_REASONS = False   # Harmony models (/api/status chat_format) write an analysis message even with thinking off
 SOFT = set()          # model-behaviour checks: reported as WARN (quality of the model), not engine failures
 
 
@@ -112,7 +113,7 @@ def chat_basic(c):
     msg = r["choices"][0]["message"]
     assert msg["role"] == "assistant" and "paris" in msg["content"].lower(), msg
     assert r["choices"][0]["finish_reason"] == "stop", r["choices"][0]
-    assert "reasoning_content" not in msg, "thinking is off by default: no reasoning expected"
+    assert ALWAYS_REASONS or "reasoning_content" not in msg, "thinking is off by default: no reasoning expected"
     assert r["usage"]["completion_tokens"] > 0
     return msg["content"]
 
@@ -122,7 +123,7 @@ def chat_stream(c):
     ch = c.stream(messages=user("Count from 1 to 5, separated by commas."), **G)
     content, reasoning, calls, fin, usage = assemble(ch)
     assert ch[-1] == "[DONE]" and fin == "stop" and usage, (fin, usage)
-    assert "1" in content and "5" in content and not reasoning and not calls, content
+    assert "1" in content and "5" in content and (ALWAYS_REASONS or not reasoning) and not calls, content
     assert ch[0]["choices"][0]["delta"].get("role") == "assistant"
     return content
 
@@ -287,7 +288,7 @@ def disconnect_then_ok(c):
     c.stream(messages=user("Write a very long essay about the ocean."), temperature=1.0, max_tokens=2000, abort_after=5)
     time.sleep(0.5)
     st = c.get("/api/status")
-    r = c.chat(messages=user("Say OK."), temperature=0, max_tokens=5)
+    r = c.chat(messages=user("Say OK."), temperature=0, max_tokens=200 if ALWAYS_REASONS else 5)
     assert r["choices"][0]["message"]["content"], r
     return st["stats"]
 
@@ -340,6 +341,8 @@ def main():
     ap.add_argument("--only", default=""); ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
     c = Client(a.url, a.key)
+    global ALWAYS_REASONS
+    ALWAYS_REASONS = c.get("/api/status").get("chat_format") == "harmony"
     only = set(x for x in a.only.split(",") if x)
     fails = warns = 0
     for fn in TESTS:
