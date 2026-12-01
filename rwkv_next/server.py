@@ -26,11 +26,8 @@ from collections import deque
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from .chat import Detok
-from .parse import StreamParser
-from .template import ChatTemplate
 from .config import BY_KEY, Settings
-from .tokenizer import RWKVTokenizer
+from .frontend import Frontend
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBUI = os.path.join(ROOT, "webui")
@@ -102,10 +99,15 @@ class EngineManager:
         model folder first (MTP_PATH=auto), then the sidecar repository MTP_REPO."""
         from .hub import resolve_model, find_hub_sidecar, model_label
         from .drafter import find_sidecar
+        from .weights import arch_of
         ref = cfg["MODEL_PATH"]
         path = resolve_model(ref, note=self._note)
         if not os.path.exists(path):
             raise FileNotFoundError(f"model not found: {ref}")
+        if arch_of(path) != "rwkv7":                  # MTP sidecars exist for plain RWKV-7 models only
+            if (cfg.get("MTP_PATH") or "").strip().lower() not in ("", "off", "none", "0", "auto"):
+                self._note("MTP: not supported for this model architecture; running without it")
+            return dict(cfg, MODEL_PATH=path, MTP_PATH="off", MODEL_LABEL=model_label(ref))
         setting = (cfg.get("MTP_PATH") or "").strip()
         force = bool(cfg.get("MTP_FORCE"))
         shape = None
@@ -223,7 +225,6 @@ class EngineManager:
 # app
 # --------------------------------------------------------------------------- #
 settings = Settings()
-tokenizer = RWKVTokenizer()
 engine = EngineManager(settings)
 app = FastAPI(title="RWKV-Infer-Next")
 
@@ -261,17 +262,22 @@ def _params(body):
          "frequency_penalty": float(g("frequency_penalty", st["FREQUENCY_PENALTY"])),
          "penalty_decay": float(g("penalty_decay", st["PENALTY_DECAY"])),
          "max_tokens": int(g("max_tokens", g("max_completion_tokens", st["MAX_TOKENS"])))}
+    fe = front()
+    if fe.stop_token_ids:                             # the model's own end-of-turn tokens (else token 0, the engine default)
+        p["stop_token_ids"] = list(fe.stop_token_ids)
     stop = body.get("stop")
-    stops = ([] if body.get("_no_default_stop") else list(st.stops())) + ([stop] if isinstance(stop, str) else list(stop or []))
+    default = [] if body.get("_no_default_stop") else (fe.default_stops() if st["STOP"].strip().lower() == "auto" else list(st.stops()))
+    stops = default + ([stop] if isinstance(stop, str) else list(stop or []))
     return p, [s for s in stops if s]
 
 
 async def _generate(prompt, body, req):
     """Yields (text_piece, finish_reason|None, stats). Applies stop strings."""
     params, stops = _params(body)
-    ids = tokenizer.encode(prompt)
+    fe = front()
+    ids = fe.tokenizer.encode(prompt)
     rid, q = engine.submit(ids, params)
-    det = Detok(tokenizer)
+    det = fe.detok()
     pending = ""                       # text held back because it might be the start of a stop string
     n_out, t0, t_first = 0, time.time(), None
     engine_done = False                # the engine finished the row itself (else release() aborts it)
@@ -349,8 +355,8 @@ def _usage(st):
             "total_tokens": st["prompt_tokens"] + st["completion_tokens"]}
 
 
-# ---- chat templates ------------------------------------------------------------------------------------- #
-_tmpl = {"key": None, "t": None}
+# ---- the running model's tokenizer / chat template / output format --------------------------------------- #
+_front = {"key": None, "f": None}
 
 
 def running_model_path():
@@ -364,14 +370,18 @@ def running_model_dir():
     return getattr(engine, "model_dir", None) or running_model_path()
 
 
-def template():
-    """The chat template for the running model / setting (reloaded when either changes)."""
+def front() -> Frontend:
+    """Tokenizer, chat template and output parser for the running model / setting (reloaded when either changes)."""
     key = (running_model_dir(), settings["CHAT_TEMPLATE"])
-    if _tmpl["key"] != key:
-        _tmpl["t"] = ChatTemplate.load(key[0], settings["CHAT_TEMPLATE"])
-        _tmpl["key"] = key
-        engine._note(f"chat template: {_tmpl['t'].origin}")
-    return _tmpl["t"]
+    if _front["key"] != key:
+        _front["f"] = Frontend.load(key[0], key[1])
+        _front["key"] = key
+        engine._note(f"chat template: {_front['f'].template.origin} (format: {_front['f'].kind})")
+    return _front["f"]
+
+
+def template():
+    return front().template
 
 
 def _thinking(body):
@@ -399,6 +409,13 @@ def _tools(body):
     return tools
 
 
+def _text_of(msg):
+    c = msg.get("content") or ""
+    if isinstance(c, list):
+        c = "".join(p.get("text", "") for p in c if isinstance(p, dict))
+    return c
+
+
 def _render(body):
     msgs = list(body.get("messages") or [])
     if settings["SYSTEM_PROMPT"].strip() and not any(m.get("role") == "system" for m in msgs):
@@ -408,11 +425,22 @@ def _render(body):
     # continue_final_message (as in transformers' apply_chat_template): the last assistant message is left open
     # and the model writes on from its end, instead of a new assistant turn being started after it
     cont = bool(body.get("continue_final_message")) and bool(msgs) and msgs[-1].get("role") == "assistant"
+    fe = front()
+    # template variables: the request's chat_template_kwargs (as vLLM / transformers pass them), then the format's own
+    kw = {k: v for k, v in (body.get("chat_template_kwargs") or {}).items()
+          if k not in ("messages", "tools", "thinking", "add_generation_prompt", "bos_token")}
+    kw.update(fe.template_kwargs(thinking, body.get("reasoning_effort", kw.get("reasoning_effort"))))
+    if cont and fe.kind == "harmony" and not _text_of(msgs[-1]).strip():
+        cont_open, msgs_r = True, msgs[:-1]           # an empty final message: just open the final channel
+    else:
+        cont_open, msgs_r = False, msgs
     try:
-        prompt = template().render(msgs, tools=tools, thinking=thinking, add_generation_prompt=not cont)
-        bare = None if cont else template().render(msgs, tools=tools, thinking=thinking, add_generation_prompt=False)
+        prompt = template().render(msgs_r, tools=tools, thinking=thinking, add_generation_prompt=(not cont) or cont_open, **kw)
+        bare = None if cont else template().render(msgs, tools=tools, thinking=thinking, add_generation_prompt=False, **kw)
     except Exception as e:
         raise HTTPException(400, f"chat template error: {e}")
+    if cont_open:
+        return prompt + "<|channel|>final<|message|>", tools, thinking, ""
     # what the generation prompt itself wrote of the assistant turn (e.g. ' <think' / ' <think></think>\n'): the
     # parser prepends it to the completion. Taken from the difference with / without add_generation_prompt, so
     # an 'Assistant:' inside the conversation can never be mistaken for it.
@@ -426,10 +454,7 @@ def _render(body):
         elif "<think" in suffix:
             prefix = suffix[suffix.rfind("<think"):]
     if cont:
-        last = msgs[-1].get("content") or ""
-        if isinstance(last, list):
-            last = "".join(p.get("text", "") for p in last if isinstance(p, dict))
-        last = last.strip()
+        last = _text_of(msgs[-1]).strip()
         i = prompt.rfind(last) if last else prompt.rfind("Assistant:")
         if i < 0:
             raise HTTPException(400, "continue_final_message: the final message was not found in the rendered prompt")
@@ -446,7 +471,8 @@ async def chat_completions(req: Request):
     prompt, tools, thinking, prefix = _render(body)
     msgs_ = body.get("messages") or []
     cont = bool(body.get("continue_final_message")) and bool(msgs_) and msgs_[-1].get("role") == "assistant"
-    mkparser = (lambda: StreamParser("", tools, reasoning=False, lstrip=False)) if cont else (lambda: StreamParser(prefix, tools))
+    fe = front()
+    mkparser = lambda: fe.parser(prefix, tools, cont=cont)
     inline = settings["REASONING_FORMAT"] == "inline"
     model = body.get("model") or model_name()
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -573,7 +599,7 @@ async def tokenize(req: Request):
         text = _render(body)[0]
     else:
         text = body.get("text", "")
-    out = {"tokens": len(tokenizer.encode(text))}
+    out = {"tokens": len(front().tokenizer.encode(text))}
     if body.get("return_prompt"):
         out["prompt"] = text
     return out
@@ -581,8 +607,14 @@ async def tokenize(req: Request):
 
 @app.get("/api/status")
 async def status():
+    if engine.state == "ready":
+        try:
+            front()                      # known before the first request (clients read chat_format)
+        except Exception:
+            pass
     return {"state": engine.state, "error": engine.error, "info": engine.info, "stats": engine.stats,
-            "model_name": model_name(), "chat_template": _tmpl["t"].origin if _tmpl["t"] else None, "uptime_s": (time.time() - engine.started_at) if engine.started_at else None,
+            "model_name": model_name(), "chat_template": _front["f"].template.origin if _front["f"] else None,
+            "chat_format": _front["f"].kind if _front["f"] else None, "uptime_s": (time.time() - engine.started_at) if engine.started_at else None,
             "log": list(engine.log)[-30:],
             "defaults": {k.lower(): settings[k] for k in ("TEMPERATURE", "TOP_P", "TOP_K", "MIN_P", "PRESENCE_PENALTY",
                                                           "FREQUENCY_PENALTY", "PENALTY_DECAY", "MAX_TOKENS", "THINKING_DEFAULT")},

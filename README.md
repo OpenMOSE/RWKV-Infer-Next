@@ -7,6 +7,9 @@ batching on CUDA graphs, int6 weights and MTP speculative decoding, behind an Op
 
 - **Models**: Hugging Face style model folders (`model.safetensors.index.json` + shards, `config.json`,
   `chat_template.jinja`), a single `.safetensors`, or a plain RWKV-7 `.pth`. Loaded lazily, one tensor at a time.
+- **Other architectures**: `cxa07X` models, i.e. a Llama-family model whose attention layers were replaced by an
+  RWKV-7 time-mix (e.g. `llm-jp-4.1-8b-thinking-cxa07X-RWKV`), with the model's own tokenizer (`tokenizer.json`) and
+  Harmony chat format. See [cxa07X models](#cxa07x-models).
 - **Chat templates**: the model's own `chat_template.jinja` (or `tokenizer_config.json`'s `chat_template`), rendered byte-for-byte like transformers'
   `apply_chat_template` (checked against transformers itself). A built-in RWKV-7 G1 template is used for checkpoints
   without one.
@@ -25,7 +28,7 @@ batching on CUDA graphs, int6 weights and MTP speculative decoding, behind an Op
 ## Quick start
 
 ```bash
-pip install -r requirements.txt          # torch (CUDA), triton, fastapi, uvicorn, jinja2, safetensors, huggingface_hub
+pip install -r requirements.txt          # torch (CUDA), triton, fastapi, uvicorn, jinja2, safetensors, huggingface_hub, tokenizers
 
 # one command: download the model from Hugging Face (once), fetch its MTP sidecar, serve on :8000
 python -m rwkv_next --model RWKV/RWKV7-G1l-2.9B-20261031 --tp 1                    # one GPU (5.1 GB)
@@ -135,6 +138,38 @@ With `RWKV_MTP_PATH=auto` (the default) the engine uses `mtp/` (or a `*.mtp.safe
 folder. The exported meta records the base model's layer count, and a sidecar made for another model is refused
 (a 7B sidecar would otherwise load on a 13B of the same width and only produce useless drafts).
 
+## cxa07X models
+
+A model folder whose `config.json` has `model_type` `llmjp_rwkv7x` (Llama embeddings, RMSNorm, SwiGLU MLP and RoPE;
+every attention layer replaced by the cxa07X time-mix: GQA heads, a causal depthwise conv on r / k / v, the RWKV-7
+state recurrence) is loaded by `rwkv_next/model_cxa.py`. It runs in the same engine: slot pool, continuous batching,
+CUDA graphs, int6 / int8 / bf16, tensor parallel (`TP` must divide the key/value head count and the MLP width).
+
+```bash
+python -m rwkv_next --model /path/to/llm-jp-4.1-8b-thinking-cxa07X-RWKV --tp 1
+```
+
+- **Tokenizer**: the folder's `tokenizer.json` (Hugging Face `tokenizers`); generation ends at the model's
+  `eos_token_id`s (`<|return|>`, `<|call|>`), not at token 0.
+- **Chat format**: the folder's Harmony template. `analysis` messages are returned as `reasoning_content`, `final`
+  as `content`, calls to `functions.NAME` as `tool_calls`. The model writes an analysis message at every effort
+  level, so reasoning is returned with thinking off too; `reasoning_effort` (`low` / `medium` / `high`) is passed to
+  the template, and thinking on / off without it means `medium` / `low`.
+- **No MTP**: speculative decoding is not implemented for this architecture (`MTP_PATH` is ignored).
+- The default stop string `\n\nUser:` only applies to RWKV-7 G1 models (`STOP=auto`).
+
+Measured on one Radeon Pro W7900 (ROCm), llm-jp-4.1-8b-thinking-cxa07X-RWKV, 2026-12-01:
+
+| | weights | single stream | vs bf16 on 5,062 tokens of Japanese / English text |
+|---|---|---|---|
+| bf16 | 17.7 GB | — | CE 2.575 |
+| int8 | 9.4 GB | — | ΔCE −0.001, KL 0.002, top-1 agreement 97.9% |
+| int6, `INT6_KEEP_INT8=att` | 7.9 GB | — | ΔCE +0.001, KL 0.005, top-1 agreement 96.3% |
+| int6 | 7.5 GB | 50 tok/s | ΔCE +0.006, KL 0.008, top-1 agreement 95.1% |
+
+16 concurrent requests: 382 tok/s in total (int6). `tools/test_cxa.py` compares the engine with the model's own
+transformers implementation (prefill, chunked prefill, eager and graph decode; `--tp 2`, `--quant`).
+
 ## Architecture
 
 Details: [docs/architecture.md](docs/architecture.md)
@@ -176,6 +211,7 @@ python tools/test_template.py --model <model folder>         # template == trans
 python tools/test_tp.py --ckpt <model> --check               # graphs vs eager, TP2 vs TP1 (+ an external reference with RWKV_REF_HARNESS)
 python tools/test_engine.py --ckpt <model> [--mtp <sidecar> --chat]   # scheduler: batched vs solo, MTP vs plain
 python tools/test_quality.py --ckpt <model> --windows <npz>  # quantisation CE / KL / top-1 vs bf16
+python tools/test_cxa.py --ckpt <cxa07X model folder>        # cxa07X engine model vs its transformers implementation
 python tools/test_client.py                                  # virtual OpenAI client against a running server
 ```
 
@@ -184,5 +220,6 @@ python tools/test_client.py                                  # virtual OpenAI cl
 ## Notes
 
 - NCCL over shared memory needs `NCCL_CUMEM_ENABLE=0` (set automatically), otherwise the first all-reduce hangs (NCCL 2.30).
-- Only plain RWKV-7 checkpoints (`blocks.*`, `emb`, `head`, optionally prefixed `rwkv7.` / `rwkv.` / `model.` / `llm.`) are supported.
+- Supported checkpoints: plain RWKV-7 (`blocks.*`, `emb`, `head`, optionally prefixed `rwkv7.` / `rwkv.` / `model.` / `llm.`) and cxa07X model folders (`layers.N.self_attn.*`, see above).
+- ROCm (AMD): CUDA graphs, torch.compile, the Triton kernels and tensor parallel (RCCL) were run on two Radeon Pro W7900.
 - The LoRA projections stay bf16 under int6 / int8: int8 LoRA measured ΔCE +0.024 (the decay / gate LoRAs are sensitive).

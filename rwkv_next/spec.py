@@ -139,7 +139,7 @@ class SpecGraphs:
             self.toks[K] = torch.zeros(self.m.slots, K + 1, dtype=torch.long, device=self.m.device)
         t0 = time.time()
         m = self.m
-        snap = (m.wkv[:, :B].clone(), m.att_shift[:, :B].clone(), m.ffn_shift[:, :B].clone())
+        snap = m.snapshot(B)
         psnap = self.pool.snapshot(B) if self.pool is not None else None
         s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
@@ -151,7 +151,7 @@ class SpecGraphs:
             picks = self._body(B, K)
         self.mem = g.pool()
         self.graphs[(B, K)] = (g, picks)
-        m.wkv[:, :B].copy_(snap[0]); m.att_shift[:, :B].copy_(snap[1]); m.ffn_shift[:, :B].copy_(snap[2])
+        m.restore(snap, B)
         if psnap is not None:
             self.pool.restore(B, psnap)
         torch.cuda.synchronize()

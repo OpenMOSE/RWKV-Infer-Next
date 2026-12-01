@@ -117,3 +117,22 @@ def model_shape(path):
 def read_json(path, name):
     p = os.path.join(model_dir(path), name)
     return json.load(open(p)) if os.path.exists(p) else None
+
+
+def arch_of(path):
+    """Which model class loads this checkpoint:
+      'rwkv7'    a plain RWKV-7 (blocks.N.att.* / blocks.N.ffn.*)                          -> model.RWKV7TP
+      'cxa07x'   a Llama-family model whose attention layers were replaced by the RWKV-7 cxa07X time-mix
+                 (layers.N.self_attn.receptance / .conv_r, Llama RMSNorm + SwiGLU MLP + RoPE) -> model_cxa.CXA07TP
+    config.json's model_type decides when present; else the tensor names."""
+    cfg = read_json(path, "config.json") or {}
+    mt = str(cfg.get("model_type") or "").lower()
+    if "rwkv7x" in mt or cfg.get("rwkv_conv_kernel") is not None:
+        return "cxa07x"
+    if mt and "rwkv" in mt:
+        return "rwkv7"
+    try:
+        keys = open_weights(path).keys()
+    except Exception:
+        return "rwkv7"
+    return "cxa07x" if "layers.0.self_attn.receptance.weight" in keys else "rwkv7"

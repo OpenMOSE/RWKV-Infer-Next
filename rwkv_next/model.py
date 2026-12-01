@@ -179,6 +179,9 @@ class Layer(nn.Module):
 # model
 # --------------------------------------------------------------------------- #
 class RWKV7TP(nn.Module):
+    arch = "rwkv7"
+    supports_mtp = True
+
     def __init__(self, cfg: dict, tp: TP, device):
         super().__init__()
         self.cfg, self.tp, self.device = cfg, tp, torch.device(device)
@@ -307,13 +310,27 @@ class RWKV7TP(nn.Module):
     def state_bytes_per_slot(self):
         return self.L * (self.Hl * self.N * self.N * 4 + 2 * self.C * 2)
 
+    def _pool(self):
+        """the state tensors, each (L, S, ...): everything a slot owns"""
+        return (self.wkv, self.att_shift, self.ffn_shift)
+
     def reset_slots(self, idx):
-        self.wkv[:, idx] = 0; self.att_shift[:, idx] = 0; self.ffn_shift[:, idx] = 0
+        for t in self._pool():
+            t[:, idx] = 0
 
     def move_slots(self, src, dst):
         """Copy slot rows src -> dst (lists). Used to keep live rows compacted at the front."""
         s = torch.as_tensor(src, device=self.device); d = torch.as_tensor(dst, device=self.device)
-        self.wkv[:, d] = self.wkv[:, s]; self.att_shift[:, d] = self.att_shift[:, s]; self.ffn_shift[:, d] = self.ffn_shift[:, s]
+        for t in self._pool():
+            t[:, d] = t[:, s]
+
+    def snapshot(self, B=None):
+        """a copy of slots [0, B) (all slots when B is None), for restore()"""
+        return tuple(t[:, :B].clone() for t in self._pool())
+
+    def restore(self, snap, B=None):
+        for t, c in zip(self._pool(), snap):
+            t[:, :B].copy_(c)
 
     # ---- forward -------------------------------------------------------- #
     def embed(self, ids):
@@ -419,7 +436,7 @@ class RWKV7TP(nn.Module):
                      if self.tap_layers else None)
         for B in sorted(batch_sizes):
             t0 = time.time()
-            snap = (self.wkv[:, :B].clone(), self.att_shift[:, :B].clone(), self.ffn_shift[:, :B].clone())
+            snap = self.snapshot(B)
             s = torch.cuda.Stream()
             s.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(s):
@@ -432,7 +449,7 @@ class RWKV7TP(nn.Module):
                 self._graph_body(B)
             pool = g.pool()
             self._graphs[B] = g
-            self.wkv[:, :B].copy_(snap[0]); self.att_shift[:, :B].copy_(snap[1]); self.ffn_shift[:, :B].copy_(snap[2])
+            self.restore(snap, B)
             torch.cuda.synchronize()
             if verbose and self.tp.rank == 0:
                 print(f"[graph] decode B={B} captured in {time.time() - t0:.1f}s", flush=True)
@@ -514,3 +531,13 @@ class RWKV7TP(nn.Module):
         h, H, rec = self.forward_verify(ids, B, taps)
         lg = self.head(h.reshape(-1, self.C)).view(B, T, -1) if self.has_head else None
         return lg, H, rec
+
+
+def load_model(path, tp: TP, device, **kw):
+    """The model class for the checkpoint at `path` (weights.arch_of), loaded as this rank's shard."""
+    from .weights import arch_of
+    arch = arch_of(path)
+    if arch == "cxa07x":
+        from .model_cxa import CXA07TP
+        return CXA07TP.load(path, tp, device, **kw)
+    return RWKV7TP.load(path, tp, device, **kw)

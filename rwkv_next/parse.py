@@ -161,3 +161,106 @@ class StreamParser:
             c, calls = extract_tool_calls(c, self.tools)
         dr, dc = r[self.sent_r:], c[self.sent_c:]
         return dr, dc, calls, (r if (self.reasoning and r.strip()) else None), c
+
+
+# --------------------------------------------------------------------------- #
+# Harmony (llm-jp-4, gpt-oss): the assistant turn is a list of messages, each on a channel
+#
+#   <|channel|>analysis<|message|>REASONING<|end|>
+#   <|start|>assistant<|channel|>final<|message|>ANSWER<|return|>
+#   <|start|>assistant to=functions.NAME<|channel|>commentary <|constrain|> json<|message|>{ARGS}<|call|>
+#
+# The parser sees the completion after the generation prompt '<|start|>assistant'. The stop tokens
+# (<|return|>, <|call|>) end the generation in the engine and never reach the text. analysis -> reasoning,
+# final (and commentary without a recipient) -> content, a message to functions.NAME -> a tool call when NAME
+# was offered (else its text stays content).
+# --------------------------------------------------------------------------- #
+H_FINAL = "<|channel|>final<|message|>"
+H_MARKS = ("<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|call|>", "<|return|>", "<|constrain|>")
+_H_MSG = re.compile(r"(?:<\|start\|>)?(.*?)<\|message\|>(.*?)(<\|end\|>|<\|call\|>|<\|return\|>|(?=<\|start\|>)|\Z)", re.S)
+_H_CHANNEL = re.compile(r"<\|channel\|>\s*(\w+)")
+_H_TO = re.compile(r"to=([\w.\-]+)")
+
+
+def harmony_messages(text):
+    """-> [(channel or None, recipient or None, body, closed)]"""
+    out = []
+    for m in _H_MSG.finditer(text):
+        head, body = m.group(1), m.group(2)
+        ch, to = _H_CHANNEL.search(head), _H_TO.search(head)
+        out.append((ch.group(1) if ch else None, to.group(1) if to else None, body, m.end() < len(text) or bool(m.group(3))))
+    return out
+
+
+class HarmonyParser:
+    """Same interface as StreamParser. cont=True: the text continues a final message (continue_final_message)."""
+
+    def __init__(self, tools=None, cont=False):
+        self.tools = tools or []
+        self.names = {(t.get("function") or t).get("name") for t in self.tools if isinstance(t, dict)}
+        self.text = H_FINAL if cont else ""
+        self.cont = cont
+        self.sent_r = self.sent_c = 0
+
+    def _view(self, final):
+        text = self.text if final else self.text[:len(self.text) - _holdback(self.text, H_MARKS)]
+        msgs = harmony_messages(text)
+        if not msgs:                       # no channel header at all: plain text (only decided at the end)
+            return "", (text if final and "<|message|>" not in text else ""), []
+        rs, cs, calls = [], [], []
+        for ch, to, body, closed in msgs:
+            if to and to.startswith("functions."):
+                name = to[len("functions."):]
+                if self.tools and name in self.names:
+                    if closed or final:
+                        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                                      "function": {"name": name, "arguments": body.strip()}})
+                    continue
+                cs.append(body)
+            elif ch == "analysis":
+                rs.append(body)
+            else:
+                cs.append(body)
+        r, c = "\n".join(rs), "".join(cs)
+        if self.tools and not calls and c.lstrip().startswith("{"):
+            # the model sometimes answers with the call as a bare JSON object {"name": ..., "arguments": ...}
+            # on the final channel: held back while streaming, decided at the end (as StreamParser does)
+            if not final:
+                return r, "", calls
+            try:
+                call = self._repair(_as_call(json.loads(c.strip()), self.names))
+            except Exception:
+                call = None
+            if call is not None:
+                return r, "", [call]
+        return r, c, calls
+
+    def _repair(self, call):
+        """arguments must be a JSON object. A bare value (the model wrote "arguments": "1234 * 5678") is wrapped
+        when the function has exactly one parameter; otherwise the text is not treated as a call."""
+        if call is None:
+            return None
+        fn = call["function"]
+        try:
+            if isinstance(json.loads(fn["arguments"]), dict):
+                return call
+            val = json.loads(fn["arguments"])
+        except Exception:
+            val = fn["arguments"]
+        spec = next(((t.get("function") or t) for t in self.tools if (t.get("function") or t).get("name") == fn["name"]), {})
+        props = list(((spec.get("parameters") or {}).get("properties") or {}).keys())
+        if len(props) != 1:
+            return None
+        fn["arguments"] = json.dumps({props[0]: val}, ensure_ascii=False)
+        return call
+
+    def feed(self, piece):
+        self.text += piece
+        r, c, _ = self._view(final=False)
+        dr, dc = r[self.sent_r:], c[self.sent_c:]
+        self.sent_r = max(self.sent_r, len(r)); self.sent_c = max(self.sent_c, len(c))
+        return dr, dc
+
+    def finish(self):
+        r, c, calls = self._view(final=True)
+        return r[self.sent_r:], c[self.sent_c:], calls, (r if (r.strip() and not self.cont) else None), c
