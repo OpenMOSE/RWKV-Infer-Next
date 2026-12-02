@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Stre
 
 from .config import BY_KEY, Settings
 from .frontend import Frontend
+from .template import ChatTemplate
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBUI = os.path.join(ROOT, "webui")
@@ -104,11 +105,10 @@ class EngineManager:
         path = resolve_model(ref, note=self._note)
         if not os.path.exists(path):
             raise FileNotFoundError(f"model not found: {ref}")
-        if arch_of(path) != "rwkv7":                  # MTP sidecars exist for plain RWKV-7 models only
-            if (cfg.get("MTP_PATH") or "").strip().lower() not in ("", "off", "none", "0", "auto"):
-                self._note("MTP: not supported for this model architecture; running without it")
-            return dict(cfg, MODEL_PATH=path, MTP_PATH="off", MODEL_LABEL=model_label(ref))
         setting = (cfg.get("MTP_PATH") or "").strip()
+        if arch_of(path) != "rwkv7":                  # the sidecar repository holds plain RWKV-7 sidecars only:
+            mtp = find_sidecar(path, setting)         # other architectures take the model folder's or an explicit path
+            return dict(cfg, MODEL_PATH=path, MTP_PATH=mtp or "off", MODEL_LABEL=model_label(ref))
         force = bool(cfg.get("MTP_FORCE"))
         shape = None
         if force:

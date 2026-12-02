@@ -66,8 +66,7 @@ class DraftPool:
         if any(not 0 <= l < model.L for l in self.d.fuse_layers):
             raise ValueError(f"MTP fuse_layers {self.d.fuse_layers} outside a {model.L}-layer model")
         m = model
-        ln0w, ln0b = m.layers[0].ln0_w, m.layers[0].ln0_b
-        self.d.bind_main(lambda ids: F.layer_norm(m.embed(ids), (m.C,), ln0w, ln0b, 1e-5), lambda ids: head_rows(m, ids))
+        self.d.bind_main(m.draft_embed, lambda ids: head_rows(m, ids))      # the model's token input for its drafter
         self.d.quantize(quant)        # weight-only int6 (drafts only steer speed, never the output): 0.5 GB bf16 -> 0.19 GB
         if compile:
             self.d.compile()          # fuses the block's ~60 small kernels (static shapes inside the spec graphs)
