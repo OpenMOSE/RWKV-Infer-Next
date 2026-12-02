@@ -39,7 +39,7 @@ load time.
 Kernel
 ------
 One kernel, two contraction forms (the same split as int8_gemm):
-  * USE_DOT=False  broadcast-and-reduce, for M <= RED_MAX_M (= 1, decode). Wide N tiles so
+  * USE_DOT=False  broadcast-and-reduce, for M <= RED_MAX_M (1; 4 on ROCm). Wide N tiles so
                    each row load is whole cache lines; split-K over chunks to
                    fill the device when N is narrow.
   * USE_DOT=True   tl.dot on the four 16-row sub-tiles, from M = RED_MAX_M + 1 (M-tiled above 64)
@@ -218,7 +218,10 @@ def _w6a16(
 # --------------------------------------------------------------------------- #
 # dispatch
 # --------------------------------------------------------------------------- #
-RED_MAX_M = 1             # reduction form only at M=1: measured, the dot form wins from M=2 (cold, graphed)
+# Largest M of the reduction form. CUDA: 1 (measured, the dot form wins from M=2, cold and graphed). ROCm: 4
+# (measured on a Radeon Pro W7900, 8B cxa07X layers: M=2 20 ms against 29 ms with the dot form, M=4 24 against 30;
+# at M=8 the reduction form loses, 44 against 31). RWKV_INT6_RED_MAX_M overrides.
+RED_MAX_M = int(__import__("os").environ.get("RWKV_INT6_RED_MAX_M") or (4 if getattr(torch.version, "hip", None) else 1))
 DOT_MIN_M = 16
 TILE_M = 64               # M tile of the dot form above this
 # Prefill goes through the same M-tiled kernel. Dequantise-then-GEMM was measured and loses at

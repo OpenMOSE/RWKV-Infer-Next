@@ -35,7 +35,10 @@ tp must divide Hkv (a rank's query heads then use only its own key/value heads) 
 State per slot: wkv (L, Hl, N, N) fp32, the token shift (L, D), the last Kc-1 pre-conv r|k|v rows
 (L, Kc-1, Hl N + 2 Hkl N) and the row's position (RoPE). A zero state is a fresh row.
 
-MTP speculative decoding (verify / rollback) is not implemented for this architecture.
+MTP speculative decoding: the drafter (mtp.py) reads the raw embedding, the hidden after the final RMSNorm and
+the output residual stream of the sidecar's fuse layers. A verify step runs K+1 tokens per row without writing the
+pool and records, per layer, the wkv inputs, the token-shift inputs and the pre-conv rows; rollback(n) replays the
+wkv recurrence over the first n tokens and takes the shift / conv rows / position at n.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .model import GROUP_K, QW, RWKV7TP, wkv7
+from .model import GROUP_K, QW, RWKV7TP, wkv7, wkv7_replay
 from .tp import TP
 
 
@@ -73,12 +76,14 @@ class CxaLayer(nn.Module):
         self.Fl = F_ // tp.world
 
     # ---- time mix ------------------------------------------------------- #
-    def part_att(self, x, v_first, wkv, shift, conv, cos, sin, cu_seqlens=None, pk=None):
+    def part_att(self, x, v_first, wkv, shift, conv, cos, sin, cu_seqlens=None, pk=None, want_rec=False):
         """x: residual (B, T, D). shift (B, D), conv (B, Kc-1, Cc), wkv (B, Hl, N, N): the rows' state.
         cos / sin (B, T, 1, N): RoPE at each row's absolute positions.
         Packed prefill (cu_seqlens): x is (1, sumT, D), the states hold one row per sequence and pk carries the
         gather indices (CXA07TP._packed_index).
-        -> (out_partial (B, T, D), v_first, new_wkv, new_shift, new_conv)"""
+        -> (out_partial (B, T, D), v_first, new_wkv, new_shift, new_conv)
+        want_rec (spec verify, unpacked): no final wkv state; -> (out_partial, v_first, wkv inputs, xln (B, T, D),
+        xp (B, Kc-1+T, Cc) = old conv rows + this call's pre-conv rows), what rollback needs."""
         B, T, D = x.shape
         M = B * T
         Hl, Hkl, N, Cl, Ckl, Kc = self.Hl, self.Hkl, self.N, self.Cl, self.Ckl, self.Kc
@@ -131,8 +136,11 @@ class CxaLayer(nn.Module):
         decay = torch.exp(-torch.exp(lnw.float())).to(x.dtype)
         k_w = k_n * (1.0 - decay + a)
         f = lambda t: t.reshape(B, T, Cl)
-        o, new_wkv = wkv7(f(r_n), f(lnw), f(k_w), f(vv), f(-kk), f(kk * a), wkv, Hl, N, cu_seqlens)
+        ins = (f(r_n), f(lnw), f(k_w), f(vv), f(-kk), f(kk * a))
+        o, new_wkv = wkv7(*ins, wkv, Hl, N, cu_seqlens, final=not want_rec)
         out = self.W_out(o.reshape(M, Cl).to(x.dtype) * g * self.out_scale).view(B, T, D)
+        if want_rec:                            # returned rather than stored: no side effects under torch.compile
+            return out, v_first, ins, xln, xp
         return out, v_first, new_wkv, new_shift, new_conv
 
     # ---- MLP (SwiGLU) --------------------------------------------------- #
@@ -147,7 +155,7 @@ class CxaLayer(nn.Module):
 
 class CXA07TP(RWKV7TP):
     arch = "cxa07x"
-    supports_mtp = False
+    supports_mtp = True
 
     def __init__(self, cfg: dict, tp: TP, device):
         nn.Module.__init__(self)
@@ -283,6 +291,10 @@ class CXA07TP(RWKV7TP):
     def _norm_out(self, x):
         return _rms(x, self.ln_out_w, self.eps)
 
+    def draft_embed(self, ids):
+        """the drafter's token input: the raw embedding (its own LayerNorm follows)"""
+        return self.embed(ids)
+
     def forward_decode(self, ids, B, rec=None):
         """One token for slots [0, B). Updates the pool in place. -> final hidden (B, D) after the output norm."""
         x = self.embed(ids).view(B, 1, self.C)
@@ -295,6 +307,8 @@ class CXA07TP(RWKV7TP):
             self.tp.all_reduce(fo)
             x = x + fo
             self.wkv[i, :B].copy_(nw); self.att_shift[i, :B].copy_(ns); self.conv[i, :B].copy_(nc)
+            if i in self.tap_layers:
+                self._tap_out[i] = x[:, -1]
         self.pos[0, :B] += 1
         return self._norm_out(x[:, -1])
 
@@ -330,6 +344,7 @@ class CXA07TP(RWKV7TP):
         cos, sin = self._rope((self.pos[0].index_select(0, slots)[pk["seq"]] + pk["t"]).view(1, -1))
         x = self.embed(ids).view(1, -1, self.C)
         v_first = None
+        tapped = {}
         for i, ly in enumerate(self.layers):
             out, v_first, nw, ns, nc = ly.part_att(x, v_first, self.wkv[i].index_select(0, slots),
                                                    self.att_shift[i].index_select(0, slots),
@@ -340,19 +355,51 @@ class CXA07TP(RWKV7TP):
             x = x + fo
             self.wkv[i].index_copy_(0, slots, nw); self.att_shift[i].index_copy_(0, slots, ns)
             self.conv[i].index_copy_(0, slots, nc)
+            if i in taps and h_positions is not None:
+                tapped[i] = x[0].index_select(0, h_positions)
         self.pos[0].index_add_(0, slots, pk["lens"])
         pos = logits_positions if logits_positions is not None else pk["last"]
         h = self._norm_out(x[0].index_select(0, pos))
         if h_positions is None:
             return h
-        return h, self._norm_out(x[0].index_select(0, h_positions))
+        return h, torch.cat([self._norm_out(x[0].index_select(0, h_positions))] + [tapped[l] for l in taps], -1)
 
-    # ---- speculative decoding ------------------------------------------- #
+    # ---- speculative decoding: verify T tokens per row, then roll back to n[b] ------------------------- #
     def forward_verify(self, ids, B, taps=()):
-        raise NotImplementedError("MTP speculative decoding is not implemented for cxa07X models")
+        """ids (B, T) long for slots [0, B). Reads the pool, does NOT write it (rollback does).
+        -> (hidden (B, T, D) after the output norm, H (B, T, D*(1+len(taps))) drafter inputs, rec)."""
+        T = ids.shape[1]
+        x = self.embed(ids).view(B, T, self.C)
+        cos, sin = self._rope(self.pos[0, :B].view(B, 1) + torch.arange(T, device=self.device).view(1, T))
+        v_first = None
+        rec = {"wkv": [], "att_in": [], "conv": []}
+        tapped = {}
+        fns = next(iter(self._compiled.values()), None) or [(ly.part_att, ly.part_ffn) for ly in self.layers]
+        for i, (fa, ff) in enumerate(fns):
+            out, v_first, ins, xln, xp = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], self.conv[i, :B],
+                                            cos, sin, want_rec=True)
+            self.tp.all_reduce(out)
+            x, fo = ff(x, out)
+            self.tp.all_reduce(fo)
+            x = x + fo
+            rec["wkv"].append(ins); rec["att_in"].append(xln); rec["conv"].append(xp)
+            if i in taps:
+                tapped[i] = x
+        h = self._norm_out(x)
+        H = torch.cat([h] + [tapped[l] for l in taps], -1) if taps else h
+        return h, H, rec
 
     def rollback(self, rec, n, B):
-        raise NotImplementedError("MTP speculative decoding is not implemented for cxa07X models")
-
-    def verify(self, ids, B, limit=None, taps=()):
-        raise NotImplementedError("MTP speculative decoding is not implemented for cxa07X models")
+        """Pool slots [0, B) := state after the first n[b] tokens of the verify (1 <= n <= T): the wkv recurrence
+        is replayed from the pool's incoming state over the first n[b] recorded steps (kernels/wkv7.wkv7_replay),
+        the token shift is the recorded input at n-1, the conv rows are the Kc-1 pre-conv rows before position n
+        (old rows included when n < Kc-1), and the position advances by n."""
+        n = n.to(self.device).long()
+        Kc, Cc = self.Kc, self.layers[0].Cc
+        si = (n - 1).view(B, 1, 1).expand(B, 1, self.C)
+        ci = (n.view(B, 1) + torch.arange(Kc - 1, device=self.device).view(1, -1)).view(B, Kc - 1, 1).expand(B, Kc - 1, Cc)
+        for i, ins in enumerate(rec["wkv"]):
+            wkv7_replay(*(t[:B] for t in ins), self.wkv[i, :B], n, self.Hl, self.N)
+            self.att_shift[i, :B].copy_(rec["att_in"][i][:B].gather(1, si).squeeze(1))
+            self.conv[i, :B].copy_(rec["conv"][i][:B].gather(1, ci))
+        self.pos[0, :B] += n

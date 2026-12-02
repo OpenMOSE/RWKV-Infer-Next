@@ -39,6 +39,13 @@ Status: the drafter architecture and the sidecar format (v1) are **frozen** (202
 - **Output:** a guess of the next K tokens.
 - **What it does not do:** it never decides the output. The main model verifies every draft (§4), so the drafter changes only the speed.
 
+**Other main-model architectures.** The drafter itself is the same for every main model; what the main model
+hands it is defined per architecture (`draft_embed`, `forward_prefill(taps=…)`, `forward_verify`, `rollback` of the
+model class). For cxa07X models (`model_cxa.py`, e.g. llm-jp-4.1-8b-thinking-cxa07X-RWKV): `e` is the raw embedding
+(no normalisation; the drafter's `le` follows), `h` is the hidden after the final RMSNorm, the taps are the output
+residual streams of the decoder layers in `fuse_layers`, and the head is `lm_head`. The attention shape of such a
+sidecar (heads, KV heads) is read from its tensors. Rollback also restores the causal-conv rows and the RoPE position.
+
 ### 1.2 Fixed and per-model choices
 
 | Item | Status | Value |

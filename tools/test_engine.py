@@ -7,7 +7,7 @@ bf16 results depend on the batch composition (the matmul for M=1 and M=8 rounds 
 exact match is not required: at the first differing token the SOLO run's top-2 logit margin must be
 small (a near-tie). A slot/state bug shows up as divergence at large margins.
 
-  python tools/test_engine.py --ckpt <plain RWKV-7 .pth> [--quant bf16] [--slots 6] [--n 24]
+  python tools/test_engine.py --ckpt <plain RWKV-7 .pth | cxa07X model folder> [--quant bf16] [--slots 6] [--n 24]
 """
 import argparse, os, queue, random, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -26,13 +26,13 @@ def main():
     ap.add_argument("--compile", action="store_true"); ap.add_argument("--eager_spec", action="store_true")
     a = ap.parse_args()
     from rwkv_next import tp as tpm
-    from rwkv_next.model import RWKV7TP
+    from rwkv_next.model import load_model
     from rwkv_next.sampler import Sampler
     from rwkv_next.engine import Executor, Scheduler
-    from rwkv_next.tokenizer import RWKVTokenizer
+    from rwkv_next.frontend import Frontend
     T = tpm.init(0, 1, 0, 0)
     dev = torch.device("cuda", 0)
-    m = RWKV7TP.load(a.ckpt, T, dev, quant=a.quant)
+    m = load_model(a.ckpt, T, dev, quant=a.quant)
     m.alloc_slots(a.slots)
     pool = None
     gs = [int(x) for x in a.graphs.split(",") if int(x) <= a.slots]      # a graph wider than the pool cannot exist
@@ -51,7 +51,8 @@ def main():
         specg = SpecGraphs(m, pool)
         for b in gs:
             specg.capture(b, rules[0][1], verbose=True)
-    tok = RWKVTokenizer()
+    fe = Frontend.load(a.ckpt)
+    tok = fe.tokenizer
     rng = random.Random(1)
     words = "the of and to in a is that for it as was with be by on not he this are or his from at which but have an they you were her she there".split()
     prompts = [tok.encode(" ".join(rng.choice(words) for _ in range(rng.randint(3, 160)))) for _ in range(a.n)]
@@ -59,7 +60,11 @@ def main():
         qs = ["日本の四季について説明してください。", "Explain how a refrigerator works.", "Pythonで二分探索を書いてください。",
               "What are the main causes of the French Revolution?", "次の英文を日本語に翻訳してください。\nThe committee decided to postpone the vote.",
               "東京から大阪への行き方を教えてください。", "Write a short poem about the sea.", "RWKVとは何ですか？"]
-        prompts = [tok.encode(f"User: {qs[i % len(qs)]}\n\nAssistant: <think>\n</think>") for i in range(a.n)]
+        if fe.kind == "g1":
+            prompts = [tok.encode(f"User: {qs[i % len(qs)]}\n\nAssistant: <think>\n</think>") for i in range(a.n)]
+        else:                                    # the model's own chat template
+            prompts = [tok.encode(fe.template.render([{"role": "user", "content": qs[i % len(qs)]}], add_generation_prompt=True,
+                                                     **fe.template_kwargs(False))) for i in range(a.n)]
     greedy = {"temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0, "presence_penalty": 0, "frequency_penalty": 0,
               "penalty_decay": 1, "max_tokens": a.max_new, "stop_token_ids": [-1]}
 

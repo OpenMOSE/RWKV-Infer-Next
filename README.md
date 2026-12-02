@@ -155,7 +155,9 @@ python -m rwkv_next --model /path/to/llm-jp-4.1-8b-thinking-cxa07X-RWKV --tp 1
   as `content`, calls to `functions.NAME` as `tool_calls`. The model writes an analysis message at every effort
   level, so reasoning is returned with thinking off too; `reasoning_effort` (`low` / `medium` / `high`) is passed to
   the template, and thinking on / off without it means `medium` / `low`.
-- **No MTP**: speculative decoding is not implemented for this architecture (`MTP_PATH` is ignored).
+- **MTP**: supported with a sidecar trained for the model (`--mtp /path/to/sidecar`, or `mtp/` in the model
+  folder). The drafter reads the raw embedding, the hidden after the final RMSNorm and the output of the sidecar's
+  fuse layers; the sidecar repository `RWKV_MTP_REPO` is not searched for this architecture.
 - The default stop string `\n\nUser:` only applies to RWKV-7 G1 models (`STOP=auto`).
 
 Measured on one Radeon Pro W7900 (ROCm), llm-jp-4.1-8b-thinking-cxa07X-RWKV, 2026-12-01:
@@ -169,6 +171,22 @@ Measured on one Radeon Pro W7900 (ROCm), llm-jp-4.1-8b-thinking-cxa07X-RWKV, 202
 
 16 concurrent requests: 382 tok/s in total (int6). `tools/test_cxa.py` compares the engine with the model's own
 transformers implementation (prefill, chunked prefill, eager and graph decode; `--tp 2`, `--quant`).
+
+With the MTP sidecar `mtp-f2` (trained for 150M tokens), same GPU, int6, sampled (temperature 0.7, top-p 0.9),
+total tok/s by number of concurrent requests, 2026-12-02:
+
+| concurrent requests | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| no MTP | 48 | 64 | 145 | 184 | 350 |
+| MTP, `MTP_K=4:3,16:2,0:0` (default) | 64 | 78 | 149 | 219–227 | 277–281 |
+
+MTP is slower at 16 concurrent requests on this GPU; `RWKV_MTP_K=4:3,8:2,0:0` keeps it to batches of 8 or fewer.
+Single stream by K: 1 → 56–59 tok/s, 2 → 54–55, 3 → 56–64, 4 → 46.
+`tools/test_cxa_mtp.py` checks the main-model side and the drafter against the sidecar bundle's end-to-end vectors.
+
+**AMD / ROCm**: the int6 kernel's `tl.dot` form is slow on Radeon (M = 2: 29 ms for the 32 layers against 18 ms at
+M = 1), so on ROCm the reduction form is used up to M = 4 (20 ms at M = 2, 24 ms at M = 4);
+`RWKV_INT6_RED_MAX_M` overrides the threshold (1 on CUDA).
 
 ## Architecture
 
@@ -212,6 +230,7 @@ python tools/test_tp.py --ckpt <model> --check               # graphs vs eager, 
 python tools/test_engine.py --ckpt <model> [--mtp <sidecar> --chat]   # scheduler: batched vs solo, MTP vs plain
 python tools/test_quality.py --ckpt <model> --windows <npz>  # quantisation CE / KL / top-1 vs bf16
 python tools/test_cxa.py --ckpt <cxa07X model folder>        # cxa07X engine model vs its transformers implementation
+python tools/test_cxa_mtp.py --ckpt <cxa07X model folder> --mtp <sidecar bundle>   # cxa07X + MTP vs the bundle's e2e vectors
 python tools/test_client.py                                  # virtual OpenAI client against a running server
 ```
 

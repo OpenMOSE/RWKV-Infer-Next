@@ -374,7 +374,8 @@ the layer, the loader, the state pool and the forward functions. The math is in 
 | second half | channel-mix `relu(W_k x)² W_v` with token shift | SwiGLU MLP: `W_gu` = gate and up in one (D, 2·Fl) matrix, `W_down` (Fl, D); no token shift |
 | state per slot | wkv, `att_shift`, `ffn_shift` | wkv, `att_shift`, `conv` (L, S, Kc−1, Hl·N + 2·Hkl·N) = the last pre-conv r\|k\|v rows, `pos` (1, S) |
 | TP constraint | `H % tp == 0`, `F % tp == 0` | `Hkv % tp == 0`, `F % tp == 0` (a rank's query heads use only its own key/value heads) |
-| MTP | yes | no (`supports_mtp = False`; `forward_verify` / `rollback` raise) |
+| MTP drafter inputs (`draft_embed`, h, taps) | `ln0(emb)`, hidden after `ln_out`, block outputs | the raw embedding, hidden after the final RMSNorm, decoder-layer outputs |
+| MTP verify record / rollback | wkv inputs, `att_in`, `ffn_in`; replay + shifts at n−1 | wkv inputs, `att_in`, `conv` = old conv rows + the step's pre-conv rows (B, Kc−1+T, Cc); replay, shift at n−1, conv rows n … n+Kc−2, `pos += n` |
 
 `RWKV7TP._pool()` lists the state tensors (each `(L, S, ...)`); `reset_slots`, `move_slots`, `snapshot` and
 `restore` loop over it, so graph capture and slot moves work for both classes. A zero state is a fresh row for
@@ -440,7 +441,7 @@ Kernel `_w6a16` (one kernel, two contraction forms):
 
 | `USE_DOT` | Used when (`plan_int6`) | Contraction |
 |---|---|---|
-| False | M ≤ `RED_MAX_M` = 1 | broadcast-multiply and `tl.sum` per 16-row sub-tile (fp32) |
+| False | M ≤ `RED_MAX_M` (1; 4 on ROCm, where `tl.dot` is slow; `RWKV_INT6_RED_MAX_M`) | broadcast-multiply and `tl.sum` per 16-row sub-tile (fp32) |
 | True | M ≥ 2 | four `tl.dot` per chunk, fp32 accumulate; int6→bf16 conversion is exact |
 
 - M tiling: `BLOCK_M = max(16, next_pow2(M))` for M ≤ 64, else 64 (`TILE_M`). The grid is
@@ -936,6 +937,7 @@ Environment variables outside the schema:
 |---|---|---|
 | `tools/test_wkv7.py` | 1 GPU | `kernels/wkv7.py` against an fp64 PyTorch reference loop (and rwkvfla if installed): plain T=1/4/300 with and without initial state, the `triton_op`/torch.compile path, varlen packed prefill with per-sequence states, in-place rollback replay of the first n[b] steps |
 | `tools/test_template.py --model <folder>` | CPU, transformers | (1) our Jinja render == `tokenizer.apply_chat_template` over system, multi-turn, thinking on/off, tools, tool calls with object/string arguments, tool results, content parts; (2) trie tokenizer ids == the model tokenizer's on every rendered prompt; (3) parser on reasoning/content/tool-call outputs, including streaming in small pieces |
+| `tools/test_cxa_mtp.py --ckpt <cxa07X folder> --mtp <sidecar bundle> [--quant]` | 1 GPU | cxa07X with MTP against the bundle's `e2e/e2e.safetensors`: the engine's h and taps (cosine) and greedy predictions; `MTPDrafter` in fp32 on the reference inputs (all drafts equal, relative error < 1e-4); verify + rollback to n equals n plain decode steps (wkv, token shift, conv rows, position), with a different n per row |
 | `tools/test_cxa.py --ckpt <cxa07X folder> [--ref <folder>] [--quant] [--tp 2] [--compile]` | 1–2 GPUs, transformers | `CXA07TP` against the model's transformers implementation: packed prefill with two prompts in three chunks (1, 2, rest), then 24 greedy steps eager and through the CUDA graph, logits compared at every position |
 | `tools/test_tp.py --ckpt <.pth> --check` | 2 GPUs (+ `RWKV_REF_HARNESS` for the optional external reference) | prefill of 3 prompts (one in two chunks) then 24 greedy decode steps: TP1 graph vs TP1 eager, TP2 vs TP1, and TP1 vs the external reference when given: max \|Δlogit\| and argmax agreement. `--bench` gives decode ms/step per batch size |
 | `tools/test_spec_sampling.py` | 1 GPU (or CPU) | the spec graph's sampling without a model: penalties advanced position by position + committed (`penalize_positions` / `commit_counts`) vs the sequential `Sampler`, tokens and table; full-vocabulary Gumbel-max vs softmax with a min-p cut |

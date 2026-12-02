@@ -338,6 +338,11 @@ class RWKV7TP(nn.Module):
             return self.emb_q[ids].to(torch.bfloat16) * self.emb_s[ids].to(torch.bfloat16)
         return self.emb_w[ids]
 
+    def draft_embed(self, ids):
+        """the MTP drafter's token input: ln0(emb), shared with the main model"""
+        ly = self.layers[0]
+        return F.layer_norm(self.embed(ids), (self.C,), ly.ln0_w, ly.ln0_b, 1e-5)
+
     def logits(self, x):
         """(M, C) final hidden (after ln_out) -> (M, V) on rank 0, None elsewhere."""
         return self.head(x) if self.has_head else None
