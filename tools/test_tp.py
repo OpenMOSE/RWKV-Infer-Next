@@ -4,7 +4,8 @@
   python tools/test_tp.py --ckpt <plain RWKV-7 .pth> --check            # tp1 graphs vs eager, tp2 vs tp1
                                                                          # (+ tp1 vs an external reference model when
                                                                          #  RWKV_REF_HARNESS=<RWKV-Communication-Harness dir>)
-  python tools/test_tp.py --ckpt <...> --bench --tp 2 --quant int6      # decode ms/step per batch size (graphs)
+  python tools/test_tp.py --ckpt <...> --bench --tp 2 --quant int6      # decode ms/step per batch size (graphs);
+                                                                         # --bench also takes a cxa07X model folder
 
 The check runs: packed prefill of 3 prompts (one of them continued in a second chunk), then 24 greedy
 decode steps eager, then the same with graphs; it compares the logits of every step."""
@@ -116,15 +117,15 @@ def spawn(world, a, port, out):
 
 def bench_run(rank, world, a, port):
     from rwkv_next import tp as tpm
-    from rwkv_next.model import RWKV7TP
+    from rwkv_next.model import load_model
     T = tpm.init(rank, world, port, rank)
     dev = torch.device("cuda", rank)
-    m = RWKV7TP.load(a.ckpt, T, dev, quant=a.quant, verbose=True, keep_int8=tuple(x for x in a.keep_int8.split(",") if x))
+    m = load_model(a.ckpt, T, dev, quant=a.quant, verbose=True, keep_int8=tuple(x for x in a.keep_int8.split(",") if x))
     Bs = [int(x) for x in a.B.split(",")]
-    m.alloc_slots(max(Bs))
+    m.alloc_slots(max(Bs), state_dtype=a.state, log_cap=a.state_log)
     if a.compile:
         m.compile(Bs)
-    m.capture_decode(Bs)
+    m.capture_decode(Bs, keep_state=False)
     for B in Bs:
         ids = torch.zeros(B, dtype=torch.long, device=dev)
         for _ in range(5): m.decode(ids, B)
@@ -146,6 +147,8 @@ if __name__ == "__main__":
     ap.add_argument("--check", action="store_true"); ap.add_argument("--bench", action="store_true")
     ap.add_argument("--tp", type=int, default=2); ap.add_argument("--B", default="1,4,16")
     ap.add_argument("--compile", action="store_true"); ap.add_argument("--keep_int8", default="")
+    ap.add_argument("--state", default="fp32", help="--bench: STATE_DTYPE (fp32 | bf16)")
+    ap.add_argument("--state_log", type=int, default=0, help="--bench: STATE_LOG (delta log tokens per row)")
     ap.add_argument("--port", type=int, default=29613); ap.add_argument("--out", default="/tmp/rwkv_next_tp")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)

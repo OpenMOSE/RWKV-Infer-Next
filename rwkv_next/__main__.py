@@ -1,5 +1,5 @@
-"""python -m rwkv_next [--model REPO_OR_PATH] [--tp N] [--quant int6|int8|bf16] [--mtp auto|off|PATH] [--host H] [--port P]
-                     [--devices 0,1] [--max-batch N] [--stop]
+"""python -m rwkv_next [--model REPO_OR_PATH] [--tp N] [--quant int6|int8|fp8|bf16] [--mtp auto|off|PATH] [--host H] [--port P]
+                     [--devices 0,1] [--replicas N] [--max-batch N] [--prefill-batch N] [--state-dtype fp32|bf16] [--state-log N] [--stop]
 
 Command-line options are shortcuts for the RWKV_* settings (they win over .env, like environment variables, and
 show as locked in the WebUI). Without options the settings come from .env / the environment.
@@ -11,7 +11,8 @@ import argparse
 import os
 
 OPTS = (("model", "MODEL_PATH", str), ("tp", "TP", int), ("quant", "QUANT", str), ("mtp", "MTP_PATH", str),
-        ("host", "HOST", str), ("port", "PORT", int), ("devices", "DEVICES", str), ("max_batch", "MAX_BATCH", int))
+        ("host", "HOST", str), ("port", "PORT", int), ("devices", "DEVICES", str), ("max_batch", "MAX_BATCH", int), ("replicas", "REPLICAS", int),
+        ("prefill_batch", "PREFILL_BATCH", int), ("state_dtype", "STATE_DTYPE", str), ("state_log", "STATE_LOG", int))
 
 
 def cli():

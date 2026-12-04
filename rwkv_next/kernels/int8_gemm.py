@@ -155,7 +155,21 @@ def _gemm_configs():
     ]
 
 
-@triton.autotune(configs=_gemm_configs(), key=["M_KEY", "N", "K", "GROUP_K"])
+def _prune_group(configs, named_args, **kwargs):
+    """A K tile must lie inside ONE scale group: the kernels load one scale row per tile (k0 // GROUP_K), so a
+    config with BLOCK_K > GROUP_K (or not dividing it) would scale part of its tile with the wrong group's
+    scale. Seen with the split-K kernel's BLOCK_K = 256 configs at GROUP_K = 128: wherever the autotuner picked
+    one, the product was off by 15-40 %. Per-channel weights have a single scale and take any tile."""
+    g = lambda k: kwargs[k] if k in kwargs else named_args.get(k)
+    if g("PER_CHANNEL"):
+        return configs
+    gk = g("GROUP_K")
+    keep = [c for c in configs if not gk or (c.kwargs["BLOCK_K"] <= gk and gk % c.kwargs["BLOCK_K"] == 0)]
+    return keep or [min(configs, key=lambda c: c.kwargs["BLOCK_K"])]
+
+
+@triton.autotune(configs=_gemm_configs(), key=["M_KEY", "N", "K", "GROUP_K"],
+                 prune_configs_by={"early_config_prune": _prune_group})
 @triton.jit
 def _w8a16_gemm(
     A, Q, S, C,
@@ -233,6 +247,7 @@ _GEMV_MAX_ELEMS = 32768
 def _prune_gemv(configs, named_args, **kwargs):
     # Only the reduction form pays BLOCK_M * BLOCK_K * BLOCK_N; the tl.dot form
     # keeps just a BLOCK_M x BLOCK_N accumulator and needs no cap.
+    configs = _prune_group(configs, named_args, **kwargs)
     if kwargs.get("USE_DOT") or named_args.get("USE_DOT"):
         return configs
     bm = kwargs.get("BLOCK_M") or named_args.get("BLOCK_M") or 1
@@ -325,7 +340,8 @@ def _wide_configs():
     ]
 
 
-@triton.autotune(configs=_wide_configs(), key=["M_KEY", "N", "K", "GROUP_K", "SPLIT_K"])
+@triton.autotune(configs=_wide_configs(), key=["M_KEY", "N", "K", "GROUP_K", "SPLIT_K"],
+                 prune_configs_by={"early_config_prune": _prune_group})
 @triton.jit
 def _w8a16_wide(
     A, Q, S, P,

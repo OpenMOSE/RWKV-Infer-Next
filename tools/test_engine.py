@@ -8,6 +8,7 @@ exact match is not required: at the first differing token the SOLO run's top-2 l
 small (a near-tie). A slot/state bug shows up as divergence at large margins.
 
   python tools/test_engine.py --ckpt <plain RWKV-7 .pth | cxa07X model folder> [--quant bf16] [--slots 6] [--n 24]
+                              [--prefill_batch 3] [--state bf16]
 """
 import argparse, os, queue, random, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -20,6 +21,9 @@ def main():
     ap.add_argument("--slots", type=int, default=6); ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--chunk", type=int, default=48); ap.add_argument("--max_new", type=int, default=40)
     ap.add_argument("--graphs", default="1,2,4,8")
+    ap.add_argument("--prefill_batch", type=int, default=0, help="dedicated prefill slots (PREFILL_BATCH): rows park there while --slots decode rows are busy")
+    ap.add_argument("--state", default="fp32", help="STATE_DTYPE: fp32 | bf16")
+    ap.add_argument("--state_log", type=int, default=0, help="STATE_LOG: delta log of this many tokens per row")
     ap.add_argument("--mtp", default="", help="sidecar: batched run uses speculative decoding, solo runs don't")
     ap.add_argument("--mtp_k", default="8:3")
     ap.add_argument("--chat", action="store_true", help="real chat prompts instead of random words")
@@ -33,14 +37,15 @@ def main():
     T = tpm.init(0, 1, 0, 0)
     dev = torch.device("cuda", 0)
     m = load_model(a.ckpt, T, dev, quant=a.quant)
-    m.alloc_slots(a.slots)
+    total = a.slots + a.prefill_batch
+    m.alloc_slots(total, state_dtype=a.state, log_cap=a.state_log)
     pool = None
     gs = [int(x) for x in a.graphs.split(",") if int(x) <= a.slots]      # a graph wider than the pool cannot exist
     if a.mtp:
         from rwkv_next.drafter import DraftPool
         from rwkv_next.mtp import parse_k_rules
         rules = parse_k_rules(a.mtp_k)
-        pool = DraftPool(a.mtp, m, a.slots, K_max=max(k for _, k in rules), compile=a.compile)
+        pool = DraftPool(a.mtp, m, total, K_max=max(k for _, k in rules), compile=a.compile)
         m.tap_layers = pool.taps
     if a.compile:
         m.compile(gs)
@@ -71,8 +76,9 @@ def main():
     def run(reqs, aborts=(), arrivals=None, spec=False):
         """reqs: list of (rid, prompt). Returns {rid: tokens}."""
         in_q, out_q = queue.Queue(), queue.Queue()
-        cfg = {"PREFILL_CHUNK": a.chunk, "MAX_PROMPT_TOKENS": 10 ** 6, "MTP_K": a.mtp_k if spec else "0:0"}
-        ex = Executor(m, Sampler(a.slots, m.V, dev), pool if spec else None)
+        cfg = {"PREFILL_CHUNK": a.chunk, "MAX_PROMPT_TOKENS": 10 ** 6, "MTP_K": a.mtp_k if spec else "0:0",
+               "PREFILL_BATCH": a.prefill_batch}
+        ex = Executor(m, Sampler(total, m.V, dev), pool if spec else None)
         ex.specg = specg if spec else None
         sch = Scheduler(ex, None, cfg, in_q, out_q, 0)
         out = {rid: [] for rid, _ in reqs}

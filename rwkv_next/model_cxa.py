@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """cxa07X: a Llama-family model whose attention layers were replaced by an RWKV-7 style time-mix
 (e.g. llm-jp-4.1-8b-thinking-cxa07X-RWKV). Same engine interface as model.RWKV7TP: packed, quantised
-(bf16 / int8 / int6), tensor parallel, slot pool, CUDA graphs.
+(bf16 / fp8 / int8 / int6), tensor parallel, slot pool, CUDA graphs.
 
 Embeddings, RMSNorms, the SwiGLU MLP and RoPE are the Llama teacher's. Per layer (D hidden, H query heads,
 Hkv key/value heads (GQA), N head size, Kc causal-conv length):
@@ -49,7 +49,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .model import GROUP_K, QW, RWKV7TP, wkv7, wkv7_replay
+from .model import GROUP_K, QW, RWKV7TP, wkv7, wkv7_lazy, wkv7_replay, wkv7_step
 from .tp import TP
 
 
@@ -76,12 +76,15 @@ class CxaLayer(nn.Module):
         self.Fl = F_ // tp.world
 
     # ---- time mix ------------------------------------------------------- #
-    def part_att(self, x, v_first, wkv, shift, conv, cos, sin, cu_seqlens=None, pk=None, want_rec=False):
+    def part_att(self, x, v_first, wkv, shift, conv, cos, sin, cu_seqlens=None, pk=None, want_rec=False, inplace=False,
+                 lazy=None):
         """x: residual (B, T, D). shift (B, D), conv (B, Kc-1, Cc), wkv (B, Hl, N, N): the rows' state.
         cos / sin (B, T, 1, N): RoPE at each row's absolute positions.
         Packed prefill (cu_seqlens): x is (1, sumT, D), the states hold one row per sequence and pk carries the
         gather indices (CXA07TP._packed_index).
         -> (out_partial (B, T, D), v_first, new_wkv, new_shift, new_conv)
+        inplace (decode): `wkv` is the pool's own rows, advanced where they are; new_wkv is None.
+        lazy (delta log, see RWKV7TP._log_begin): `wkv` is only read, the tokens go to the rows' logs.
         want_rec (spec verify, unpacked): no final wkv state; -> (out_partial, v_first, wkv inputs, xln (B, T, D),
         xp (B, Kc-1+T, Cc) = old conv rows + this call's pre-conv rows), what rollback needs."""
         B, T, D = x.shape
@@ -137,7 +140,12 @@ class CxaLayer(nn.Module):
         k_w = k_n * (1.0 - decay + a)
         f = lambda t: t.reshape(B, T, Cl)
         ins = (f(r_n), f(lnw), f(k_w), f(vv), f(-kk), f(kk * a))
-        o, new_wkv = wkv7(*ins, wkv, Hl, N, cu_seqlens, final=not want_rec)
+        if lazy is not None:
+            o, new_wkv = wkv7_lazy(*ins, wkv, lazy, Hl, N), None
+        elif inplace:
+            o, new_wkv = wkv7_step(*ins, wkv, Hl, N), None
+        else:
+            o, new_wkv = wkv7(*ins, wkv, Hl, N, cu_seqlens, final=not want_rec)
         out = self.W_out(o.reshape(M, Cl).to(x.dtype) * g * self.out_scale).view(B, T, D)
         if want_rec:                            # returned rather than stored: no side effects under torch.compile
             return out, v_first, ins, xln, xp
@@ -237,20 +245,11 @@ class CXA07TP(RWKV7TP):
                          q_ffn, group_k)
             ly.W_down = QW(to(g(f + "down_proj.weight")[:, fs].t()), q_ffn, group_k)
             torch.cuda.empty_cache()
-        emb = g("embed_tokens.weight")
-        if quant in ("int8", "int6"):                # per-row int8 (rows are only gathered), as RWKV7TP
-            q = torch.empty(emb.shape, dtype=torch.int8, device=dev); s = torch.empty(emb.shape[0], 1, dtype=torch.float16, device=dev)
-            for i0 in range(0, emb.shape[0], 8192):
-                x = emb[i0:i0 + 8192].to(dev).float()
-                sc = (x.abs().amax(-1, keepdim=True) / 127).clamp(min=1e-10)
-                q[i0:i0 + 8192] = torch.round(x / sc).clamp(-127, 127).to(torch.int8); s[i0:i0 + 8192] = sc.half()
-            m.register_buffer("emb_q", q); m.register_buffer("emb_s", s)
-        else:
-            m.register_buffer("emb_w", to(emb))
+        m.load_embedding(g("embed_tokens.weight"), quant)      # per row when quantised, as RWKV7TP
         m.register_buffer("ln_out_w", to(g("norm.weight")))
         m.register_buffer("inv_freq", (1.0 / (cfg["rope_theta"] ** (torch.arange(0, N, 2, dtype=torch.float32) / N))).to(dev))
         if m.has_head:
-            qh = quant_head if quant in ("int8", "int6") else "bf16"
+            qh = m.head_quant(quant, quant_head)
             m.head = QW(to(g("lm_head.weight").t()), qh, group_k)
         del sd
         torch.cuda.empty_cache()
@@ -263,20 +262,22 @@ class CXA07TP(RWKV7TP):
         return m
 
     # ---- state pool ----------------------------------------------------- #
-    def alloc_slots(self, S):
+    def alloc_slots(self, S, state_dtype="fp32", log_cap=0):
         dev, bf = self.device, torch.bfloat16
         self.slots = S
-        self.wkv = torch.zeros(self.L, S, self.Hl, self.N, self.N, device=dev, dtype=torch.float32)
+        self.wkv = torch.zeros(self.L, S, self.Hl, self.N, self.N, device=dev, dtype=self._state_dtype(state_dtype))
         self.att_shift = torch.zeros(self.L, S, self.C, device=dev, dtype=bf)
         self.conv = torch.zeros(self.L, S, self.Kc - 1, self.layers[0].Cc, device=dev, dtype=bf)
         self.pos = torch.zeros(1, S, device=dev, dtype=torch.long)       # (1, S): next position of the row (RoPE)
+        self._alloc_log(S, log_cap)
         return self.state_bytes_per_slot() * S
 
     def state_bytes_per_slot(self):
-        return self.L * (self.Hl * self.N * self.N * 4 + self.C * 2 + (self.Kc - 1) * self.layers[0].Cc * 2) + 8
+        return (self.L * (self.Hl * self.N * self.N * self.wkv.element_size() + self.C * 2 + (self.Kc - 1) * self.layers[0].Cc * 2) + 8
+                + self._log_bytes())
 
     def _pool(self):
-        return (self.wkv, self.att_shift, self.conv, self.pos)
+        return (self.wkv, self.att_shift, self.conv, self.pos) + ((*self.log, self.nlog) if self.log_cap else ())
 
     # ---- forward -------------------------------------------------------- #
     def _rope(self, pos):
@@ -300,16 +301,24 @@ class CXA07TP(RWKV7TP):
         x = self.embed(ids).view(B, 1, self.C)
         cos, sin = self._rope(self.pos[0, :B].view(B, 1))
         v_first = None
+        cnt = self._log_begin(B, 1) if self.log_cap else None
         for i, (fa, ff) in enumerate(self._layer_fns(B)):
-            out, v_first, nw, ns, nc = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], self.conv[i, :B], cos, sin)
+            if cnt is None:
+                out, v_first, _, ns, nc = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], self.conv[i, :B], cos, sin,
+                                             inplace=True)
+            else:
+                out, v_first, _, ns, nc = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], self.conv[i, :B], cos, sin,
+                                             lazy=self._log_rows(i, B, cnt))
             self.tp.all_reduce(out)
             x, fo = ff(x, out)
             self.tp.all_reduce(fo)
             x = x + fo
-            self.wkv[i, :B].copy_(nw); self.att_shift[i, :B].copy_(ns); self.conv[i, :B].copy_(nc)
+            self.att_shift[i, :B].copy_(ns); self.conv[i, :B].copy_(nc)      # the wkv state was advanced in place
             if i in self.tap_layers:
                 self._tap_out[i] = x[:, -1]
         self.pos[0, :B] += 1
+        if cnt is not None:
+            self.nlog[0, :B] = cnt + 1
         return self._norm_out(x[:, -1])
 
     def _packed_index(self, cu_seqlens, Nn):
@@ -338,6 +347,8 @@ class CXA07TP(RWKV7TP):
         """Packed prefill of N sequences into `slots` (see RWKV7TP.forward_prefill); fresh rows start from the
         zero state at position 0, the others continue their slot (chunked prefill)."""
         Nn = slots.numel()
+        if self.log_cap and bool((self.nlog[0].index_select(0, slots[~fresh]) > 0).any()):
+            self.flush_state()                  # a row that decoded is continued by a prefill (not the engine's order)
         if fresh.any():
             self.reset_slots(slots[fresh])
         pk = self._packed_index(cu_seqlens, Nn)
@@ -375,9 +386,10 @@ class CXA07TP(RWKV7TP):
         rec = {"wkv": [], "att_in": [], "conv": []}
         tapped = {}
         fns = next(iter(self._compiled.values()), None) or [(ly.part_att, ly.part_ffn) for ly in self.layers]
+        cnt = self._log_begin(B, T) if self.log_cap else None      # delta log: the T tokens go to the log, uncommitted
         for i, (fa, ff) in enumerate(fns):
             out, v_first, ins, xln, xp = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], self.conv[i, :B],
-                                            cos, sin, want_rec=True)
+                                            cos, sin, want_rec=True, lazy=None if cnt is None else self._log_rows(i, B, cnt))
             self.tp.all_reduce(out)
             x, fo = ff(x, out)
             self.tp.all_reduce(fo)
@@ -398,8 +410,11 @@ class CXA07TP(RWKV7TP):
         Kc, Cc = self.Kc, self.layers[0].Cc
         si = (n - 1).view(B, 1, 1).expand(B, 1, self.C)
         ci = (n.view(B, 1) + torch.arange(Kc - 1, device=self.device).view(1, -1)).view(B, Kc - 1, 1).expand(B, Kc - 1, Cc)
+        if self.log_cap:                        # delta log: the verify's tokens are in the log; n of them now count
+            self.nlog[0, :B] += n
         for i, ins in enumerate(rec["wkv"]):
-            wkv7_replay(*(t[:B] for t in ins), self.wkv[i, :B], n, self.Hl, self.N)
+            if not self.log_cap:
+                wkv7_replay(*(t[:B] for t in ins), self.wkv[i, :B], n, self.Hl, self.N)
             self.att_shift[i, :B].copy_(rec["att_in"][i][:B].gather(1, si).squeeze(1))
             self.conv[i, :B].copy_(rec["conv"][i][:B].gather(1, ci))
         self.pos[0, :B] += n

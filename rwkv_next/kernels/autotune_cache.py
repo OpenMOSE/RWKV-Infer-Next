@@ -29,6 +29,7 @@ import torch
 KERNEL_NAMES = ("_w8a16_gemm", "_w8a16_gemv", "_w8a16_wide", "_w8a16_splitk")
 INT6_KERNEL_NAMES = ("_w6a16",)                                    # kernels/int6_gemm.py
 WKV_KERNEL_NAMES = ("_wkv7_fwd",)                                  # kernels/wkv7.py
+FP8_KERNEL_NAMES = ("_wf8a16",)                                    # kernels/fp8_gemm.py
 _lock = threading.Lock()
 _loaded = False
 _path = None
@@ -46,6 +47,11 @@ def _kernels():
     ks.update({n: getattr(int6_gemm, n) for n in INT6_KERNEL_NAMES
                if isinstance(getattr(int6_gemm, n, None), Autotuner)})
     ks.update({n: getattr(wkv7, n) for n in WKV_KERNEL_NAMES if isinstance(getattr(wkv7, n, None), Autotuner)})
+    # fp8_gemm.py is not part of the file name's source hash (adding it would drop every existing cache), so
+    # its entries carry the hash of their own source in the name they are stored under
+    from . import fp8_gemm
+    h = hashlib.sha1(open(fp8_gemm.__file__, "rb").read()).hexdigest()[:10]
+    ks.update({f"{n}@{h}": getattr(fp8_gemm, n) for n in FP8_KERNEL_NAMES if isinstance(getattr(fp8_gemm, n, None), Autotuner)})
     return ks
 
 

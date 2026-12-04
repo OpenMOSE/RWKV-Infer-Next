@@ -134,13 +134,15 @@ class SpecGraphs:
             pool.accept_graph(B, H, drafts, j)
         return picks
 
-    def capture(self, B, K, verbose=False):
+    def capture(self, B, K, verbose=False, keep_state=True):
+        """keep_state=False: no live rows (engine start-up); see RWKV7TP.capture_decode"""
         if K not in self.toks:
             self.toks[K] = torch.zeros(self.m.slots, K + 1, dtype=torch.long, device=self.m.device)
         t0 = time.time()
         m = self.m
-        snap = m.snapshot(B)
-        psnap = self.pool.snapshot(B) if self.pool is not None else None
+        snap = m.snapshot(B) if keep_state else None
+        psnap = self.pool.snapshot(B) if (self.pool is not None and keep_state) else None
+        csnap = self.counts[:B].clone() if (self.counts is not None and keep_state) else None
         s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(2):
@@ -151,9 +153,18 @@ class SpecGraphs:
             picks = self._body(B, K)
         self.mem = g.pool()
         self.graphs[(B, K)] = (g, picks)
-        m.restore(snap, B)
-        if psnap is not None:
-            self.pool.restore(B, psnap)
+        if keep_state:
+            m.restore(snap, B)
+            if psnap is not None:
+                self.pool.restore(B, psnap)
+            if csnap is not None:
+                self.counts[:B].copy_(csnap)
+        else:
+            m.reset_slots(slice(0, B))
+            if self.pool is not None:
+                self.pool.reset(list(range(B)))
+            if self.counts is not None:
+                self.counts[:B].zero_()
         torch.cuda.synchronize()
         if verbose:
             print(f"[graph] spec step B={B} K={K} captured in {time.time() - t0:.1f}s", flush=True)

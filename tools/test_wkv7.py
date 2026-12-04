@@ -7,7 +7,7 @@ with per-sequence initial states, and the rollback replay (first n[b] steps, in 
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
-from rwkv_next.kernels.wkv7 import wkv7, wkv7_replay
+from rwkv_next.kernels.wkv7 import wkv7, wkv7_replay, wkv7_step, wkv7_lazy, wkv7_merge
 
 
 def ref(r, w, k, v, a, b, s0):
@@ -87,6 +87,66 @@ def main():
         _, s_ref = ref(*(x[i:i + 1, :int(n[i])] for x in ins), s0[i:i + 1])
         es = rel(st[i:i + 1], s_ref); ok = es < 1e-3; bad += not ok
         print(f"replay row {i} keep {int(n[i])}/{T}: state rel {es:.2e}  {'ok' if ok else 'FAIL'}")
+    # in-place decode step (on a slice of a larger pool, as the model calls it), eager and under torch.compile;
+    # fp32 and bf16 state storage (bf16: the state is rounded once per step, so the tolerance is its 8-bit mantissa)
+    B, T = 3, 6
+    ins = inputs(B, T, H, K, dev, 123)
+    s0 = torch.randn(B, H, K, K, device=dev) * 0.3
+    o_ref, s_ref = ref(*ins, s0)
+    for dt, tol in ((torch.float32, 1e-3), (torch.bfloat16, 3e-2)):
+        for mode in ("eager", "op"):
+            pool = torch.zeros(B + 2, H, K, K, device=dev, dtype=dt); pool[:B] = s0; pool[B:] = 7.0
+            fn = (lambda *x: wkv7_step(*x, H, K)) if mode == "eager" else torch.compile(lambda *x: wkv7_step(*x, H, K) * 1.0)
+            os_ = [fn(*(flat(x[:, t:t + 1]) for x in ins), pool[:B]) for t in range(T)]
+            eo, es = rel(torch.cat(os_, 1).view(B, T, H, K), o_ref), rel(pool[:B].float(), s_ref)
+            ok = eo < max(2e-2, tol) and es < tol and bool((pool[B:] == 7.0).all())
+            bad += not ok
+            print(f"step in place, state {str(dt).split('.')[-1]:8s} {mode:5s}: o rel {eo:.2e}  state rel {es:.2e}  {'ok' if ok else 'FAIL'}")
+    # the functional paths with a bf16 state: the new state comes back in the state's dtype
+    stb = s0.bfloat16()
+    o, s = wkv7(*map(flat, ins), stb, H, K)
+    _, s_refb = ref(*ins, stb)
+    ok = s.dtype == torch.bfloat16 and rel(s.float(), s_refb) < 1e-2; bad += not ok
+    print(f"functional, bf16 state: dtype {s.dtype}, state rel {rel(s.float(), s_refb):.2e}  {'ok' if ok else 'FAIL'}")
+    # delta log: a stream of decode steps (T = 1) and speculative verifies (T = 4, of which n[b] are kept), the
+    # state only written by merges; outputs and the merged state against the reference recurrence over the
+    # tokens that were kept. Rows keep different counts, so their logs fill and merge at different steps.
+    B, cap = 3, 8
+    g = torch.Generator(device="cpu").manual_seed(5)
+    for dt, tol in ((torch.float32, 1e-3), (torch.bfloat16, 2e-2)):
+        for mode in ("eager", "op"):
+            s0 = torch.randn(B, H, K, K, device=dev) * 0.3
+            st = s0.to(dt).clone()
+            logs = tuple(torch.zeros(B, cap, H * K, device=dev, dtype=torch.bfloat16) for _ in range(5))
+            cnt = torch.zeros(B, dtype=torch.long, device=dev)
+            lazy = (lambda *x: wkv7_lazy(*x, H, K)) if mode == "eager" else torch.compile(lambda *x: wkv7_lazy(*x, H, K) * 1.0)
+            kept = [[] for _ in range(B)]                    # per row: the inputs of the tokens that count
+            worst_o, merges = 0.0, 0
+            for step in range(14):
+                T = 1 if step % 3 else 4
+                ins = inputs(B, T, H, K, dev, 500 + step)
+                full = cnt + T > cap
+                wkv7_merge(logs, st, torch.where(full, cnt, torch.zeros_like(cnt)), H, K); merges += int(full.sum())
+                cnt = torch.where(full, torch.zeros_like(cnt), cnt)
+                o = lazy(*map(flat, ins), st, logs, cnt).view(B, T, H, K)
+                n = torch.ones(B, dtype=torch.long) if T == 1 else torch.randint(1, T + 1, (B,), generator=g)
+                for i in range(B):
+                    hist = [torch.cat(list(col), 1) for col in zip(*kept[i])] if kept[i] else None
+                    cur = [x[i:i + 1] for x in ins]
+                    seq = cur if hist is None else [torch.cat([h_, c_], 1) for h_, c_ in zip(hist, cur)]
+                    o_ref, _ = ref(*seq, s0[i:i + 1].to(dt).float())
+                    worst_o = max(worst_o, rel(o[i:i + 1], o_ref[:, -T:]))
+                    kept[i].append([x[i:i + 1, :int(n[i])] for x in ins])
+                cnt = cnt + n.to(dev)
+            wkv7_merge(logs, st, cnt, H, K)                  # flush
+            es = 0.0
+            for i in range(B):
+                seq = [torch.cat([x[j] for x in kept[i]], 1) for j in range(6)]
+                es = max(es, rel(st[i:i + 1].float(), ref(*seq, s0[i:i + 1].to(dt).float())[1]))
+            ok = worst_o < max(2e-2, tol) and es < tol and merges > 0
+            bad += not ok
+            print(f"delta log, state {str(dt).split('.')[-1]:8s} {mode:5s}: o rel {worst_o:.2e}  merged state rel {es:.2e}  "
+                  f"({merges} row merges)  {'ok' if ok else 'FAIL'}")
     print("ALL PASSED" if not bad else f"{bad} FAILED")
     sys.exit(1 if bad else 0)
 

@@ -41,20 +41,36 @@ def _free_port():
 # --------------------------------------------------------------------------- #
 # engine lifecycle
 # --------------------------------------------------------------------------- #
+class _Group:
+    """One replica: the rank processes of one copy of the model (TP ranks), their queues and command channel."""
+
+    def __init__(self, idx):
+        self.idx = idx
+        self.procs, self.chan = [], None
+        self.in_q = self.out_q = None
+        self.state, self.info, self.stats = "loading", {}, {}
+        self.load = 0                                 # requests the front has given it and not yet released
+
+
 class EngineManager:
+    """Spawns and monitors the engine processes. REPLICAS copies of the model run side by side, each on its own
+    TP GPUs with its own scheduler; a request goes to the copy with the fewest open requests."""
+
     def __init__(self, settings: Settings):
         self.st = settings
         self.ctx = mp.get_context("spawn")
-        self.procs, self.chan = [], None
-        self.in_q = self.out_q = None
+        self.groups: list[_Group] = []
         self.state, self.info, self.error, self.stats = "stopped", {}, "", {}
         self.started_at = None
         self.cfg = {}
-        self.streams: dict[str, tuple] = {}          # rid -> (loop, asyncio.Queue)
+        self.streams: dict[str, tuple] = {}          # rid -> (loop, asyncio.Queue, group)
         self.lock = threading.Lock()
         self.log = deque(maxlen=200)
-        self._reader = None
         self.gen = 0                                  # increments per (re)start: stale events are dropped
+
+    @property
+    def procs(self):
+        return [p for g in self.groups for p in g.procs]
 
     def _note(self, msg):
         self.log.append(f"{time.strftime('%H:%M:%S')} {msg}")
@@ -78,22 +94,33 @@ class EngineManager:
         self.model_dir = cfg["MODEL_PATH"]
         self.gen += 1
         world = int(cfg["TP"])
-        self.in_q, self.out_q = self.ctx.Queue(), self.ctx.Queue()
-        chan_name = None
-        if world > 1:
-            from .channel import Channel
-            self.chan = Channel(None, world - 1, create=True)
-            chan_name = self.chan.name
-        port = _free_port()
+        reps = max(1, int(cfg.get("REPLICAS") or 1))
+        devs = [x.strip() for x in str(cfg.get("DEVICES") or "").split(",") if x.strip()] or [str(i) for i in range(world * reps)]
+        if len(devs) < world * reps:
+            self.state, self.error = "error", f"REPLICAS={reps} x TP={world} needs {world * reps} GPUs, DEVICES lists {len(devs)}"
+            self._note(self.error)
+            return
         from .engine import rank_main
-        self.procs = [self.ctx.Process(target=rank_main, args=(r, world, cfg, chan_name, self.in_q, self.out_q, port), daemon=True)
-                      for r in range(world)]
+        self.groups = []
+        for gi in range(reps):
+            g = _Group(gi)
+            gcfg = dict(cfg, DEVICES=",".join(devs[gi * world:(gi + 1) * world]))
+            g.in_q, g.out_q = self.ctx.Queue(), self.ctx.Queue()
+            chan_name = None
+            if world > 1:
+                from .channel import Channel
+                g.chan = Channel(None, world - 1, create=True)
+                chan_name = g.chan.name
+            port = _free_port()
+            g.procs = [self.ctx.Process(target=rank_main, args=(r, world, gcfg, chan_name, g.in_q, g.out_q, port), daemon=True)
+                       for r in range(world)]
+            self.groups.append(g)
         for p in self.procs:
             p.start()
-        self._note(f"engine starting: tp={world} quant={cfg['QUANT']} model={cfg['MODEL_LABEL']}"
+        self._note(f"engine starting: tp={world}" + (f" x {reps} replicas" if reps > 1 else "") + f" quant={cfg['QUANT']} model={cfg['MODEL_LABEL']}"
                    + (f" mtp={cfg['MTP_PATH']}" if cfg["MTP_PATH"] else " (no MTP)"))
-        self._reader = threading.Thread(target=self._read, args=(self.gen, self.out_q), daemon=True)
-        self._reader.start()
+        for g in self.groups:
+            threading.Thread(target=self._read, args=(self.gen, g), daemon=True).start()
 
     def _resolve(self, cfg):
         """Hugging Face repository ids -> local paths (downloads into the HF cache), and the MTP sidecar: the
@@ -124,25 +151,28 @@ class EngineManager:
         return dict(cfg, MODEL_PATH=path, MTP_PATH=mtp or "off", MODEL_LABEL=model_label(ref))
 
     def stop(self):
-        if self.in_q is not None and self.state == "ready":
-            try:
-                self.in_q.put(("stop",))
-            except Exception:
-                pass
+        for g in self.groups:
+            if g.in_q is not None and g.state == "ready":
+                try:
+                    g.in_q.put(("stop",))
+                except Exception:
+                    pass
+        procs = self.procs
         t0 = time.time()
-        for p in self.procs:
+        for p in procs:
             p.join(timeout=max(0.1, 5 - (time.time() - t0)))
-        for p in self.procs:
+        for p in procs:
             if p.is_alive():
                 p.kill()
-        for p in self.procs:
+        for p in procs:
             p.join(timeout=5)
-        self.procs = []
-        if self.chan is not None:
-            self.chan.close(unlink=True); self.chan = None
+        for g in self.groups:
+            if g.chan is not None:
+                g.chan.close(unlink=True); g.chan = None
+        self.groups = []
         self.gen += 1
         with self.lock:
-            for rid, (loop, q) in list(self.streams.items()):
+            for rid, (loop, q, _) in list(self.streams.items()):
                 loop.call_soon_threadsafe(q.put_nowait, ([], "error:engine_restarted", {}))
             self.streams.clear()
         self.state = "stopped"
@@ -153,12 +183,39 @@ class EngineManager:
         self.st.reload()
         self.start()
 
-    def _read(self, gen, out_q):
+    def _merge(self):
+        """status of the whole engine from its replicas: counts and rates add up"""
+        gs = self.groups
+        if not gs:
+            return
+        info = dict(gs[0].info)
+        if len(gs) > 1 and info:
+            info["replicas"] = len(gs)
+            for k in ("decode_slots", "prefill_slots"):
+                if k in info:
+                    info[k] = sum(g.info.get(k, 0) for g in gs)
+        self.info = info
+        st = {}
+        for g in gs:
+            for k, v in g.stats.items():
+                if k == "mtp_tok_per_step":
+                    continue
+                if isinstance(v, (int, float)):
+                    st[k] = st.get(k, 0) + v
+        m = [g.stats.get("mtp_tok_per_step") for g in gs if g.stats.get("mtp_tok_per_step")]
+        for k in [k for k in st if k.startswith("busy_")]:           # fractions of time: the replicas' mean
+            st[k] /= len(gs)
+        if any(g.stats for g in gs):
+            st["mtp_tok_per_step"] = (sum(m) / len(m)) if m else None
+        self.stats = st
+
+    def _read(self, gen, g):
+        out_q = g.out_q
         while gen == self.gen:
             try:
                 msg = out_q.get(timeout=0.5)
             except queue.Empty:
-                if self.state in ("loading", "ready") and self.procs and not all(p.is_alive() for p in self.procs):
+                if self.state in ("loading", "ready") and g.procs and not all(p.is_alive() for p in g.procs):
                     if gen == self.gen:
                         was, self.state = self.state, "error"
                         self.error = self.error or f"engine process exited while {was} (see console)"
@@ -175,12 +232,14 @@ class EngineManager:
                         if s is not None:
                             s[0].call_soon_threadsafe(s[1].put_nowait, (ids, fin, info))
             elif kind == "stats":
-                self.stats = msg[1]
+                g.stats = msg[1]; self._merge()
             elif kind == "info":
-                self.info = msg[1]
+                g.info = msg[1]; self._merge()
             elif kind == "ready":
-                self.state = "ready"
-                self._note(f"engine ready in {time.time() - self.started_at:.0f}s")
+                g.state = "ready"
+                if gen == self.gen and self.state == "loading" and all(x.state == "ready" for x in self.groups):
+                    self.state = "ready"
+                    self._note(f"engine ready in {time.time() - self.started_at:.0f}s")
             elif kind == "error":
                 self.state, self.error = "error", msg[1]
                 self._note("engine error: " + msg[1].strip().splitlines()[-1])
@@ -190,17 +249,18 @@ class EngineManager:
         """the engine is gone: end every open request now instead of letting clients wait for tokens"""
         with self.lock:
             streams = list(self.streams.values()); self.streams.clear()
-        for loop, q in streams:
+        for loop, q, _ in streams:
             loop.call_soon_threadsafe(q.put_nowait, ([], "error:" + why, {}))
         for p in self.procs:          # the surviving ranks would wait in NCCL forever, spinning their GPU
             if p.is_alive():
                 p.kill()
-        if self.chan is not None:     # nothing reads the command channel any more
-            try:
-                self.chan.close(unlink=True)
-            except Exception:
-                pass
-            self.chan = None
+        for g in self.groups:         # nothing reads the command channels any more
+            if g.chan is not None:
+                try:
+                    g.chan.close(unlink=True)
+                except Exception:
+                    pass
+                g.chan = None
 
     # ---- requests ----------------------------------------------------------
     def submit(self, prompt_ids, params):
@@ -210,15 +270,19 @@ class EngineManager:
         loop = asyncio.get_running_loop()
         q = asyncio.Queue()
         with self.lock:
-            self.streams[rid] = (loop, q)
-        self.in_q.put(("add", rid, prompt_ids, params))
+            g = min(self.groups, key=lambda x: x.load)       # the replica with the fewest open requests
+            g.load += 1
+            self.streams[rid] = (loop, q, g)
+        g.in_q.put(("add", rid, prompt_ids, params))
         return rid, q
 
     def release(self, rid, abort):
         with self.lock:
-            self.streams.pop(rid, None)
-        if abort and self.in_q is not None and self.state == "ready":
-            self.in_q.put(("abort", rid))
+            s = self.streams.pop(rid, None)
+            if s is not None:
+                s[2].load -= 1
+        if abort and s is not None and s[2].in_q is not None and self.state == "ready":
+            s[2].in_q.put(("abort", rid))
 
 
 # --------------------------------------------------------------------------- #

@@ -241,7 +241,7 @@ The state lives in the same slot pool as the main RWKV state.
 | `commit_rows(slot, rows, toks, start)` | each prefill chunk | depth-1 steps for (H of position i, token i+1) |
 | `chain` / `draft(B, t, K)` | start of a speculative step | commit (H, t) at depth 1, then K−1 more depths fed their own outputs. Returns K drafts per row |
 | `accept(B, Hs, drafts, j)` / `accept_graph` | after verify | commit the j accepted drafts at depth 1 (one batched call); `H := Hs[j]` |
-| `plain_step(B, H_new, t_prev)` | a plain (non-speculative) decode step | commit (H, t_prev); `H := H_new` |
+| `plain_step(B, H_new)` | a plain (non-speculative) decode step | `H := H_new`; the row is marked stale and its next draft starts from an empty window (nothing is committed: no drafter work on plain steps) |
 
 ### 3.4 Prefill
 

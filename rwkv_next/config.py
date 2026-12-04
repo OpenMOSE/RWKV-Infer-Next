@@ -40,22 +40,49 @@ SCHEMA: list[Setting] = [
       "cache), a local model folder (safetensors + chat_template.jinja), a .safetensors file or a plain RWKV-7 .pth", restart=True),
     S("MODEL_NAME", "str", "", "model", "Model name", "Name reported by the API (`model` field). Empty: the folder / file name"),
     S("QUANT", "choice", "int6", "model", "Weight quantisation",
-      "int6: 74% of int8's memory and bandwidth. int8: near-lossless. bf16: none", choices=("int6", "int8", "bf16"), restart=True),
+      "int6: 74% of int8's memory and bandwidth. int8: near-lossless. fp8: 8-bit float (E4M3) weights, int8's size; "
+      "stores FP8 checkpoints exactly. bf16: none", choices=("int6", "int8", "fp8", "bf16"), restart=True),
     S("INT6_KEEP_INT8", "str", "", "model", "Parts kept at int8 under int6",
       "att / ffn / att,ffn. Keeping att at int8 removes ~60% of int6's error (+0.6 GB on a 7B)", restart=True),
     S("QUANT_GROUP_K", "choice", "128", "model", "Quantisation group size", "64 is slightly more accurate (+0.1 GB on a 7B)",
       choices=("128", "64"), restart=True),
+    S("FP8_NATIVE", "str", "auto", "model", "Native FP8 GEMM (fp8)",
+      "With QUANT=fp8, matrix products of many rows (large decode batches, prefill) use the GPU's FP8 x FP8 tensor-core GEMM "
+      "(cuBLASLt), which needs the activations in FP8 as well. auto: above 64 rows; a number: "
+      "from that many rows; off: never", restart=True),
+    S("FP8_ACT_TERMS", "choice", "2", "model", "FP8 activation terms",
+      "How the native FP8 GEMM gets its activations. 2: a bf16 activation is split into two FP8 values, which holds it exactly "
+      "(same output quality as FP8 weights alone). 1: one FP8 value, faster and less accurate (measured top-1 agreement with bf16 "
+      "91.4% instead of 93.4%)", choices=("2", "1"), restart=True),
     # ---- parallel ----
     S("TP", "int", 1, "parallel", "Tensor parallel size", "GPUs per model; must divide the head count and the FFN width", restart=True),
-    S("DEVICES", "str", "", "parallel", "GPUs", "e.g. 0,1. Empty: 0..TP-1", restart=True),
+    S("REPLICAS", "int", 1, "parallel", "Replicas",
+      "Independent copies of the model, each on its own TP GPUs (REPLICAS x TP GPUs in all); a request goes to the least "
+      "loaded copy. For throughput: on GPUs without a fast interconnect two replicas serve about twice the batch of TP=2. "
+      "TP is for models that need several GPUs and for single-stream speed", restart=True),
+    S("DEVICES", "str", "", "parallel", "GPUs", "e.g. 0,1 (replica by replica). Empty: 0..REPLICAS*TP-1", restart=True),
     # ---- engine ----
-    S("MAX_BATCH", "int", 32, "engine", "Concurrent sequences (slots)", "Rows of the state pool", restart=True),
-    S("GRAPH_BATCH_SIZES", "str", "1,2,4,8,16,32", "engine", "CUDA graph batch sizes",
-      "Decode steps of these sizes replay one graph; other sizes round up", restart=True),
+    S("MAX_BATCH", "int", 32, "engine", "Decode batch (rows)", "Sequences decoding at once: rows of the state pool", restart=True),
+    S("PREFILL_BATCH", "int", 0, "engine", "Prefill batch (rows)",
+      "Extra state rows used only for prompts in prefill: up to this many prompts are prefilled while the decode batch is "
+      "full, and take a decode row as soon as one frees. 0: prefill and decode share the MAX_BATCH rows", restart=True),
+    S("STATE_DTYPE", "choice", "fp32", "engine", "Stored WKV state",
+      "bf16 halves the state's memory (more rows fit) and its traffic per decode step; the recurrence itself still runs in fp32",
+      choices=("fp32", "bf16"), restart=True),
+    S("STATE_LOG", "int", 0, "engine", "WKV delta log (tokens)",
+      "0: every decode step rewrites the WKV state. N > 0: the last N tokens' updates are kept in a per-row log and the "
+      "state is rewritten only when the log is full, so a step moves the state through memory about half as often and a "
+      "speculative step's rollback is free; costs log memory per row (8B cxa07X: 1.3 MB per row and token)", restart=True),
+    S("GRAPH_BATCH_SIZES", "str", "auto", "engine", "CUDA graph batch sizes",
+      "Decode steps of these sizes replay one graph; other sizes round up. auto: powers of two, closer steps above 32, "
+      "up to the decode batch. all: every size (no padding; start-up takes minutes). Ranges are accepted: 1-16,32,48-72", restart=True),
     S("COMPILE", "bool", True, "engine", "torch.compile", "Fuses the element-wise kernels (start-up takes longer)", restart=True),
     S("PREFILL_CHUNK", "int", 2048, "engine", "Prefill chunk (tokens)", "Long prompts are prefilled in chunks of this size", restart=True),
     S("PREFILL_CHUNK_BUSY", "int", 512, "engine", "Prefill chunk while decoding",
       "Chunk size while other rows are decoding: smaller keeps their streams smooth", restart=True),
+    S("PREFILL_INTERVAL_MS", "int", 0, "engine", "Prefill interval while decoding (ms)",
+      "While rows are decoding, prefill passes are at least this far apart, so prompts arriving one by one share a pass "
+      "(each pass stalls the decode batch). 0: prefill as soon as a prompt is there (lowest time to first token)", restart=True),
     S("MAX_PROMPT_TOKENS", "int", 32768, "engine", "Max prompt tokens", "", restart=True),
     # ---- mtp ----
     S("MTP_PATH", "str", "auto", "mtp", "MTP sidecar",

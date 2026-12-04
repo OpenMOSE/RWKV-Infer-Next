@@ -74,6 +74,8 @@ class DraftPool:
         self.cin = m.C * (1 + len(self.taps))
         self.st = self.d.new_state(slots)
         self.H = torch.zeros(slots, self.cin, device=m.device, dtype=torch.bfloat16)
+        # rows whose window has a hole (they took plain steps, see plain_step): emptied before their next draft
+        self.stale = torch.zeros(slots, dtype=torch.bool, device=m.device)
         self.window = self.d.cfg["window"]
 
     # ---- slot pool -----------------------------------------------------------------------------------
@@ -89,12 +91,12 @@ class DraftPool:
     def reset(self, slots):
         s = self.st
         i = torch.as_tensor(slots, device=s.pos.device)
-        s.kc[i] = 0; s.vc[i] = 0; s.slot_pos[i] = -1; s.ffn_x[i] = 0; s.pos[i] = 0; self.H[i] = 0
+        s.kc[i] = 0; s.vc[i] = 0; s.slot_pos[i] = -1; s.ffn_x[i] = 0; s.pos[i] = 0; self.H[i] = 0; self.stale[i] = False
 
     def move(self, src, dst):
         s = self.st
         a = torch.as_tensor(src, device=s.pos.device); b = torch.as_tensor(dst, device=s.pos.device)
-        for t in (s.kc, s.vc, s.slot_pos, s.ffn_x, s.pos, self.H):
+        for t in (s.kc, s.vc, s.slot_pos, s.ffn_x, s.pos, self.H, self.stale):
             t[b] = t[a]
 
     # ---- protocol ------------------------------------------------------------------------------------
@@ -107,13 +109,20 @@ class DraftPool:
         if int(v.pos[0]) == 0 and start_pos > 0:
             v.pos = torch.tensor([start_pos], device=rows.device)
         n = torch.tensor([rows.shape[0]], device=rows.device)
-        self.d.commit(v, rows.unsqueeze(0), toks.unsqueeze(0), n)
+        self.d.commit(v, rows.unsqueeze(0), toks.unsqueeze(0), n, compiled=False)      # T = the prompt's length
         s = self.st
         s.kc[i] = v.kc; s.vc[i] = v.vc; s.slot_pos[i] = v.slot_pos; s.ffn_x[i] = v.ffn_x; s.pos[i] = v.pos
 
     @torch.inference_mode()
     def draft(self, B, t, K):
         """Commit (H[b], t[b]) for slots [0, B) and draft K tokens. t (B,) long. -> (B, K) long."""
+        # a stale row starts from an empty window (static shapes, no host sync: this runs inside the spec graph).
+        # An empty or short window is what the drafter sees after any prompt; a window with a hole is not
+        s, st = self.st, self.stale[:B]
+        s.slot_pos[:B] = torch.where(st.unsqueeze(1), torch.full_like(s.slot_pos[:B], -1), s.slot_pos[:B])
+        s.pos[:B] = torch.where(st, torch.zeros_like(s.pos[:B]), s.pos[:B])
+        s.ffn_x[:B] = torch.where(st.unsqueeze(1), torch.zeros_like(s.ffn_x[:B]), s.ffn_x[:B])
+        self.stale[:B] = False
         v = self.view(slice(0, B))
         d = self.d.chain(v, self.H[:B], t, K)
         self.store(slice(0, B), v)
@@ -139,20 +148,26 @@ class DraftPool:
 
     def snapshot(self, B):
         s = self.st
-        return tuple(t[:B].clone() for t in (s.kc, s.vc, s.slot_pos, s.ffn_x, s.pos, self.H))
+        return tuple(t[:B].clone() for t in (s.kc, s.vc, s.slot_pos, s.ffn_x, s.pos, self.H, self.stale))
 
     def restore(self, B, snap):
         s = self.st
-        for t, v in zip((s.kc, s.vc, s.slot_pos, s.ffn_x, s.pos, self.H), snap):
+        for t, v in zip((s.kc, s.vc, s.slot_pos, s.ffn_x, s.pos, self.H, self.stale), snap):
             t[:B].copy_(v)
 
     @torch.inference_mode()
-    def plain_step(self, B, H_new, t_prev):
-        """A row took a plain decode step with input t_prev: commit (H[b], t_prev[b]) and keep H_new."""
-        v = self.view(slice(0, B))
-        self.d.commit(v, self.H[:B].unsqueeze(1), t_prev.unsqueeze(1), torch.ones(B, dtype=torch.long, device=t_prev.device))
-        self.store(slice(0, B), v)
+    def plain_step(self, B, H_new, t_prev=None):
+        """Rows [0, B) took a plain decode step. Only the pending drafter input is kept (H := H_new): the pair
+        (H, t_prev) is NOT committed to the drafter's window.
+
+        Committing it would run the drafter block for every row on every plain step, i.e. exactly when the batch
+        is too large to speculate (K = 0): measured on the 8B cxa07X at 48 rows, about a third of the step, plus a
+        recompilation of the block for every batch size it had not seen. Skipped positions are simply missing
+        from the drafter's attention window. Drafts never change the output, so this can only lower the
+        acceptance rate for a while after the batch has shrunk back into the speculative range: the row is
+        marked stale, and its next draft starts from an empty window that refills with every committed token."""
         self.H[:B] = H_new
+        self.stale[:B] = True
 
 
 def head_rows(m, ids):
@@ -162,6 +177,10 @@ def head_rows(m, ids):
         from .kernels.int8_gemm import dequantize_int8
         q, s = (h.q, h.s) if ids is None else (h.q[:, ids], h.s[:, ids])
         return dequantize_int8(q, s, h.gk).t().contiguous().to(torch.bfloat16)
+    if h.quant == "fp8":
+        from .kernels.fp8_gemm import dequantize_fp8
+        q, s = (h.q, h.s) if ids is None else (h.q[:, ids], h.s[:, ids])
+        return dequantize_fp8(q, s).t().contiguous().to(torch.bfloat16)
     if h.quant == "int6":
         from .kernels.int6_gemm import dequantize_int6
         w = dequantize_int6(h.lo, h.hi, h.s, h.gk)

@@ -228,14 +228,17 @@ class MTPDrafter(torch.nn.Module):
 
     # ---- protocol ------------------------------------------------------------------------------------------ #
     @torch.inference_mode()
-    def commit(self, st, hin, tok, n):
+    def commit(self, st, hin, tok, n, compiled=True):
         """depth-1 steps of committed positions: row i = (hidden of position pos+i, token at pos+i+1), i < n[b].
-        hin (B,T,Cin), tok (B,T), n (B,) long (0..T). -> out (B,T,C) (row i -> the drafts for position pos+i+2)."""
+        hin (B,T,Cin), tok (B,T), n (B,) long (0..T). -> out (B,T,C) (row i -> the drafts for position pos+i+2).
+        compiled=False: the plain block. The compiled one is specialised per (B, T); a call whose T is whatever a
+        prompt's length happens to be (prefill) would compile a new copy each time, seconds during which every
+        decoding row waits."""
         B, T = tok.shape
         ar = torch.arange(T, device=tok.device)
         valid = ar.unsqueeze(0) < n.unsqueeze(1)
         pos = st.pos.unsqueeze(1) + ar.unsqueeze(0)
-        out, x2 = self._blk(hin.to(self.dtype), tok, 1, st.ffn_x, pos, valid, st)
+        out, x2 = (self._blk if compiled else self._block)(hin.to(self.dtype), tok, 1, st.ffn_x, pos, valid, st)
         has = n > 0
         lastx = x2[torch.arange(B, device=tok.device), (n - 1).clamp_min(0)]
         st.ffn_x = torch.where(has.unsqueeze(1), lastx.to(st.ffn_x.dtype), st.ffn_x)

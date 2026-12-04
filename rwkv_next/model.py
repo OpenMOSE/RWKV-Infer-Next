@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RWKV-7 for inference: packed, quantised (bf16 / int8 / int6) and tensor parallel.
+"""RWKV-7 for inference: packed, quantised (bf16 / fp8 / int8 / int6) and tensor parallel.
 
 Everything is loaded straight into the inference layout (no training modules in between):
 every matrix is stored (in, out), the twelve attention matrices are batched into four, and
@@ -30,7 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .kernels.wkv7 import wkv7 as _wkv7, wkv7_replay
+from .kernels.wkv7 import wkv7 as _wkv7, wkv7_replay, wkv7_step as _wkv7_step, wkv7_lazy as _wkv7_lazy, wkv7_merge
 from .tp import TP
 
 GROUP_K = 128
@@ -40,11 +40,12 @@ GROUP_K = 128
 # weights
 # --------------------------------------------------------------------------- #
 class QW(nn.Module):
-    """One (in, out) weight, or a (B, in, out) batch of them: bf16, int8 or int6."""
+    """One (in, out) weight, or a (B, in, out) batch of them: bf16, fp8, int8 or int6."""
 
     def __init__(self, w, quant="bf16", group_k=GROUP_K):
         super().__init__()
         self.quant = quant
+        self.native = None              # fp8: (min rows, activation terms) of the native GEMM path, () when unused
         self.K, self.N = w.shape[-2], w.shape[-1]
         if quant == "int6":
             from .kernels.int6_gemm import quantize_int6
@@ -56,6 +57,10 @@ class QW(nn.Module):
             q, s, g = quantize_int8(w, group_k)
             self.register_buffer("q", q); self.register_buffer("s", s)
             self.gk = g
+        elif quant == "fp8":
+            from .kernels.fp8_gemm import quantize_fp8
+            q, s = quantize_fp8(w)
+            self.register_buffer("q", q); self.register_buffer("s", s)
         else:
             self.register_buffer("w", w.contiguous())
 
@@ -68,6 +73,18 @@ class QW(nn.Module):
             from .kernels.int8_gemm import int8_matmul_op, plan_int8
             sk, ud = plan_int8(x.shape[-2], self.N, self.K, x.shape[0] if x.dim() == 3 else 1)
             return int8_matmul_op(x, self.q, self.s, self.gk, sk, ud)
+        if self.quant == "fp8":
+            from .kernels.fp8_gemm import fp8_matmul_op, plan_fp8
+            if self.native is None:                     # resolved once, on the first call
+                from .kernels import fp8_native
+                rows, terms = fp8_native.settings()
+                self.native = (rows, terms) if (rows is not None and fp8_native.available(self.q.device)) else ()
+            if self.native and x.shape[-2] >= self.native[0]:
+                # many rows (large decode batches, prefill): the GPU's own FP8 x FP8 GEMM (kernels/fp8_native.py)
+                from .kernels.fp8_native import fp8_native_op
+                return fp8_native_op(x, self.q, self.s, self.native[1])
+            sk, ud = plan_fp8(x.shape[-2], self.N, self.K, x.shape[0] if x.dim() == 3 else 1, self.q.device)
+            return fp8_matmul_op(x, self.q, self.s, sk, ud)
         return torch.bmm(x, self.w) if (x.dim() == 3 and self.w.dim() == 3) else x @ self.w
 
     def nbytes(self):
@@ -81,6 +98,21 @@ def wkv7(r, w, k, v, a, b, state, H, N, cu_seqlens=None, final=True):
     bf = lambda t: t if t.dtype == torch.bfloat16 else t.bfloat16()
     o, s = _wkv7(bf(r), bf(w), bf(k), bf(v), bf(a), bf(b), state, H, N, cu_seqlens, final)
     return o.view(B, T, C), s
+
+
+def wkv7_step(r, w, k, v, a, b, state, H, N):
+    """wkv7 for a decode step, `state` (B, H, N, N) advanced in place (kernels/wkv7.wkv7_step). Returns o."""
+    B, T, C = r.shape
+    bf = lambda t: t if t.dtype == torch.bfloat16 else t.bfloat16()
+    return _wkv7_step(bf(r), bf(w), bf(k), bf(v), bf(a), bf(b), state, H, N).view(B, T, C)
+
+
+def wkv7_lazy(r, w, k, v, a, b, state, lazy, H, N):
+    """wkv7 with a delta log (kernels/wkv7.wkv7_lazy): `state` is only read; lazy = (lw, lk, lv, la, lb, cnt), the
+    rows' logs and log lengths. The call's tokens are appended to the logs. Returns o."""
+    B, T, C = r.shape
+    bf = lambda t: t if t.dtype == torch.bfloat16 else t.bfloat16()
+    return _wkv7_lazy(bf(r), bf(w), bf(k), bf(v), bf(a), bf(b), state, tuple(lazy[:5]), lazy[5], H, N).view(B, T, C)
 
 
 def _shift(x, prev, cu_seqlens=None, starts=None):
@@ -110,9 +142,12 @@ class Layer(nn.Module):
         self.Cl = self.Hl * N
 
     # ---- time mix ------------------------------------------------------- #
-    def part_att(self, x, v_first, wkv, att_shift, cu_seqlens=None, starts=None, rec=None, want_rec=False):
+    def part_att(self, x, v_first, wkv, att_shift, cu_seqlens=None, starts=None, rec=None, want_rec=False, inplace=False,
+                 lazy=None):
         """x: residual (B, T, C) (layer 0: the embedding, ln0 applied here).
-        Returns (x, out_partial (B,T,C), v_first (B,T,Cl), new_wkv, new_att_shift, xln)."""
+        Returns (x, out_partial (B,T,C), v_first (B,T,Cl), new_wkv, new_att_shift, xln).
+        inplace (decode): `wkv` is the pool's own rows and is advanced where it is; new_wkv is None.
+        lazy (decode / verify with a delta log): `wkv` is only read, the tokens go to the rows' logs; new_wkv is None."""
         if self.i == 0:
             x = F.layer_norm(x, (self.C,), self.ln0_w, self.ln0_b, 1e-5)
         B, T, C = x.shape
@@ -152,7 +187,12 @@ class Layer(nn.Module):
         ins = (vw(r), vw(w), vw(k), vw(v), vw(-kk), vw(kk * a))
         if rec is not None:                     # spec verify: keep what rollback replays (views, no copy)
             rec.append(ins)
-        out, new_wkv = wkv7(*ins, wkv, Hl, N, cu_seqlens, final=not want_rec)
+        if lazy is not None:
+            out, new_wkv = wkv7_lazy(*ins, wkv, lazy, Hl, N), None
+        elif inplace:
+            out, new_wkv = wkv7_step(*ins, wkv, Hl, N), None
+        else:
+            out, new_wkv = wkv7(*ins, wkv, Hl, N, cu_seqlens, final=not want_rec)
         out = F.group_norm(out.view(M, Cl).to(x.dtype), Hl, self.lnx_w, self.lnx_b, self.lnx_eps)
         out = out + ((r.view(M, Hl, N) * k.view(M, Hl, N) * self.r_k).sum(-1, keepdim=True) * v.view(M, Hl, N)).view(M, Cl)
         out = self.W_out(out * g).view(B, T, C)
@@ -272,20 +312,10 @@ class RWKV7TP(nn.Module):
             ly.W_k = QW(to(g(f + "key.weight")[fs].t()), q_ffn, group_k)
             ly.W_v = QW(to(g(f + "value.weight")[:, fs].t()), q_ffn, group_k)
             torch.cuda.empty_cache()
-        # embedding: per-row int8 when quantised (rows are only gathered)
-        emb = g("emb.weight")
-        if quant in ("int8", "int6"):
-            q = torch.empty(emb.shape, dtype=torch.int8, device=dev); s = torch.empty(emb.shape[0], 1, dtype=torch.float16, device=dev)
-            for i0 in range(0, emb.shape[0], 8192):
-                x = emb[i0:i0 + 8192].to(dev).float()
-                sc = (x.abs().amax(-1, keepdim=True) / 127).clamp(min=1e-10)
-                q[i0:i0 + 8192] = torch.round(x / sc).clamp(-127, 127).to(torch.int8); s[i0:i0 + 8192] = sc.half()
-            m.register_buffer("emb_q", q); m.register_buffer("emb_s", s)
-        else:
-            m.register_buffer("emb_w", to(emb))
+        m.load_embedding(g("emb.weight"), quant)
         m.register_buffer("ln_out_w", to(g("ln_out.weight"))); m.register_buffer("ln_out_b", to(g("ln_out.bias")))
         if m.has_head:
-            qh = quant_head if quant in ("int8", "int6") else "bf16"
+            qh = m.head_quant(quant, quant_head)
             m.head = QW(to(g("head.weight").t()), qh, group_k)
         del sd
         torch.cuda.empty_cache()
@@ -297,22 +327,100 @@ class RWKV7TP(nn.Module):
                   + f", weights {gb:.2f} GB on {dev}", flush=True)
         return m
 
+    @staticmethod
+    def head_quant(quant, quant_head="int8"):
+        """the head's format: int8 under int6 / int8, FP8 under fp8, else bf16"""
+        return quant_head if quant in ("int8", "int6") else ("fp8" if quant == "fp8" else "bf16")
+
+    @torch.no_grad()
+    def load_embedding(self, emb, quant):
+        """Embedding table (V, C), a CPU tensor. Rows are only gathered, so a quantised table is stored per row:
+        int8 with an fp16 scale (int6 / int8), or FP8 (E4M3) with a power-of-two scale (fp8)."""
+        dev = self.device
+        if quant not in ("int8", "int6", "fp8"):
+            self.register_buffer("emb_w", emb.to(dev, dtype=torch.bfloat16).contiguous())
+            return
+        f8 = quant == "fp8"
+        q = torch.empty(emb.shape, dtype=torch.uint8 if f8 else torch.int8, device=dev)
+        s = torch.empty(emb.shape[0], 1, dtype=torch.float32 if f8 else torch.float16, device=dev)
+        for i0 in range(0, emb.shape[0], 8192):
+            x = emb[i0:i0 + 8192].to(dev).float()
+            if f8:
+                from .kernels.fp8_gemm import quantize_fp8
+                qc, sc = quantize_fp8(x.t())                     # scale per column of (C, rows) = per row
+                q[i0:i0 + 8192] = qc.t(); s[i0:i0 + 8192] = sc.t()
+            else:
+                sc = (x.abs().amax(-1, keepdim=True) / 127).clamp(min=1e-10)
+                q[i0:i0 + 8192] = torch.round(x / sc).clamp(-127, 127).to(torch.int8); s[i0:i0 + 8192] = sc.half()
+        self.register_buffer("emb_q", q); self.register_buffer("emb_s", s)
+
     # ---- state pool ----------------------------------------------------- #
-    def alloc_slots(self, S):
-        """S rows of recurrent state on this rank."""
+    @staticmethod
+    def _state_dtype(name):
+        """STATE_DTYPE: how the WKV state is stored between calls (the kernel computes in fp32 either way).
+        bf16 halves the state's memory and traffic and keeps fp32's range; fp16 is not offered (its range and
+        its subnormals are what a long-running state cannot afford)."""
+        return {"fp32": torch.float32, "bf16": torch.bfloat16, None: torch.float32, "": torch.float32}[name]
+
+    def alloc_slots(self, S, state_dtype="fp32", log_cap=0):
+        """S rows of recurrent state on this rank. log_cap > 0: a delta log of that many tokens per row (STATE_LOG)."""
         dev, bf = self.device, torch.bfloat16
         self.slots = S
-        self.wkv = torch.zeros(self.L, S, self.Hl, self.N, self.N, device=dev, dtype=torch.float32)
+        self.wkv = torch.zeros(self.L, S, self.Hl, self.N, self.N, device=dev, dtype=self._state_dtype(state_dtype))
         self.att_shift = torch.zeros(self.L, S, self.C, device=dev, dtype=bf)
         self.ffn_shift = torch.zeros(self.L, S, self.C, device=dev, dtype=bf)
+        self._alloc_log(S, log_cap)
         return self.state_bytes_per_slot() * S
 
+    # ---- delta log (STATE_LOG): the WKV state is not rewritten every token ---------------------------------
+    # Per row and layer the (w, k, v, a, b) of the last tokens are kept; a decode or verify step reads the state
+    # and the log (kernels/wkv7.wkv7_lazy), and a row's log is merged into its state only when the next step's
+    # tokens would not fit. nlog (1, S): each row's log length, the same on every layer and every rank.
+    def _alloc_log(self, S, log_cap):
+        self.log_cap = int(log_cap or 0)
+        if self.log_cap:
+            Cl = self.Hl * self.N
+            self.log = tuple(torch.zeros(self.L, S, self.log_cap, Cl, device=self.device, dtype=torch.bfloat16) for _ in range(5))
+            self.nlog = torch.zeros(1, S, dtype=torch.long, device=self.device)
+        else:
+            self.log, self.nlog = (), None
+
+    def _log_bytes(self):
+        return self.L * 5 * self.log_cap * self.Hl * self.N * 2
+
+    def _log_rows(self, i, B, cnt):
+        """part_att's `lazy` argument for layer i, rows [0, B)"""
+        return (self.log[0][i, :B], self.log[1][i, :B], self.log[2][i, :B], self.log[3][i, :B], self.log[4][i, :B], cnt)
+
+    def _log_begin(self, B, T):
+        """Before a step of T tokens on rows [0, B): rows whose log cannot take T more entries are merged into
+        their state (every layer), and their log length becomes 0. Static shapes, no host sync (CUDA-graph safe).
+        -> the rows' log lengths (B,), where the step's tokens are appended."""
+        c = self.nlog[0, :B]
+        full = c + T > self.log_cap
+        nm = torch.where(full, c, torch.zeros_like(c))
+        for i in range(self.L):
+            wkv7_merge(tuple(t[i, :B] for t in self.log), self.wkv[i, :B], nm, self.Hl, self.N)
+        c = torch.where(full, torch.zeros_like(c), c)
+        self.nlog[0, :B] = c
+        return c
+
+    def flush_state(self):
+        """merge every row's log into its state (before anything reads or continues the state directly)"""
+        if not self.log_cap:
+            return
+        S = self.slots
+        nm = self.nlog[0].clone()
+        for i in range(self.L):
+            wkv7_merge(tuple(t[i, :S] for t in self.log), self.wkv[i, :S], nm, self.Hl, self.N)
+        self.nlog.zero_()
+
     def state_bytes_per_slot(self):
-        return self.L * (self.Hl * self.N * self.N * 4 + 2 * self.C * 2)
+        return self.L * (self.Hl * self.N * self.N * self.wkv.element_size() + 2 * self.C * 2) + self._log_bytes()
 
     def _pool(self):
         """the state tensors, each (L, S, ...): everything a slot owns"""
-        return (self.wkv, self.att_shift, self.ffn_shift)
+        return (self.wkv, self.att_shift, self.ffn_shift) + ((*self.log, self.nlog) if self.log_cap else ())
 
     def reset_slots(self, idx):
         for t in self._pool():
@@ -322,7 +430,11 @@ class RWKV7TP(nn.Module):
         """Copy slot rows src -> dst (lists). Used to keep live rows compacted at the front."""
         s = torch.as_tensor(src, device=self.device); d = torch.as_tensor(dst, device=self.device)
         for t in self._pool():
-            t[:, d] = t[:, s]
+            # layer by layer: t[:, d] = t[:, s] gathers every layer of the moved rows into one temporary first
+            # (8B cxa07X: 67 MB per row), which is an out-of-memory error on a full GPU when many rows finish in
+            # the same step. Per layer the gather-then-scatter order (a swap reads the originals) is the same.
+            for l in range(t.shape[0]):
+                t[l, d] = t[l, s]
 
     def snapshot(self, B=None):
         """a copy of slots [0, B) (all slots when B is None), for restore()"""
@@ -335,7 +447,10 @@ class RWKV7TP(nn.Module):
     # ---- forward -------------------------------------------------------- #
     def embed(self, ids):
         if hasattr(self, "emb_q"):
-            return self.emb_q[ids].to(torch.bfloat16) * self.emb_s[ids].to(torch.bfloat16)
+            q = self.emb_q[ids]
+            if q.dtype == torch.uint8:                  # FP8 rows (E4M3 -> bf16 is exact)
+                q = q.view(torch.float8_e4m3fn)
+            return q.to(torch.bfloat16) * self.emb_s[ids].to(torch.bfloat16)
         return self.emb_w[ids]
 
     def draft_embed(self, ids):
@@ -384,15 +499,22 @@ class RWKV7TP(nn.Module):
         x = self.embed(ids).view(B, 1, self.C)
         v_first = None
         fns = self._layer_fns(B)
+        cnt = self._log_begin(B, 1) if self.log_cap else None
         for i, (fa, ff) in enumerate(fns):
-            x, out, v_first, nw, nsa, xln = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B])
+            if cnt is None:
+                x, out, v_first, _, nsa, xln = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], inplace=True)
+            else:
+                x, out, v_first, _, nsa, xln = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B],
+                                                  lazy=self._log_rows(i, B, cnt))
             self.tp.all_reduce(out)
             x, fo, nsf, xx = ff(x, out, self.ffn_shift[i, :B])
             self.tp.all_reduce(fo)
             x = x + fo
-            self.wkv[i, :B].copy_(nw); self.att_shift[i, :B].copy_(nsa); self.ffn_shift[i, :B].copy_(nsf)
+            self.att_shift[i, :B].copy_(nsa); self.ffn_shift[i, :B].copy_(nsf)      # the wkv state was advanced in place
             if i in self.tap_layers:
                 self._tap_out[i] = x[:, -1]
+        if cnt is not None:
+            self.nlog[0, :B] = cnt + 1
         return F.layer_norm(x[:, -1], (self.C,), self.ln_out_w, self.ln_out_b, 1e-5)
 
     def forward_prefill(self, ids, cu_seqlens, slots, fresh, logits_positions=None, taps=(), h_positions=None):
@@ -401,6 +523,8 @@ class RWKV7TP(nn.Module):
         chunked prefill). Returns the final hidden (after ln_out) at each sequence's last token
         (N, C), or at `logits_positions` (flat indices) when given."""
         Nn = slots.numel()
+        if self.log_cap and bool((self.nlog[0].index_select(0, slots[~fresh]) > 0).any()):
+            self.flush_state()                  # a row that decoded is continued by a prefill (not the engine's order)
         if fresh.any():
             self.reset_slots(slots[fresh])
         starts = cu_seqlens[:-1].long()
@@ -427,9 +551,12 @@ class RWKV7TP(nn.Module):
         return h, torch.cat([hr] + [tapped[l] for l in taps], -1)
 
     # ---- CUDA graphs ---------------------------------------------------- #
-    def capture_decode(self, batch_sizes, verbose=True):
+    def capture_decode(self, batch_sizes, verbose=True, keep_state=True):
         """One graph per batch size: ids buffer -> pool update -> logits buffer (rank 0) / hidden.
-        Every rank captures in the same order (the all-reduces are inside the graphs)."""
+        Every rank captures in the same order (the all-reduces are inside the graphs).
+        keep_state=False: the pool holds no live rows (engine start-up), so the rows a capture dirties are
+        zeroed afterwards instead of being saved and restored. The saved copy is a second state pool for the
+        largest batch size (the 8B cxa07X: 67 MB per row), which is what limits the slot count on a full GPU."""
         import time
         pool = None
         batch_sizes = sorted({b for b in batch_sizes if 0 < b <= self.slots})
@@ -439,9 +566,9 @@ class RWKV7TP(nn.Module):
         self._g_logits = torch.zeros(Bmax, self.V, dtype=torch.bfloat16, device=self.device) if self.has_head else None
         self._g_H = (torch.zeros(Bmax, self.C * (1 + len(self.tap_layers)), dtype=torch.bfloat16, device=self.device)
                      if self.tap_layers else None)
-        for B in sorted(batch_sizes):
-            t0 = time.time()
-            snap = self.snapshot(B)
+        for B in sorted(batch_sizes, reverse=True):   # largest first: the graphs share one memory pool, and a smaller
+            t0 = time.time()                         # capture fits the blocks a larger one left (not the other way round)
+            snap = self.snapshot(B) if keep_state else None
             s = torch.cuda.Stream()
             s.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(s):
@@ -454,7 +581,10 @@ class RWKV7TP(nn.Module):
                 self._graph_body(B)
             pool = g.pool()
             self._graphs[B] = g
-            self.restore(snap, B)
+            if snap is not None:
+                self.restore(snap, B)
+            else:
+                self.reset_slots(slice(0, B))
             torch.cuda.synchronize()
             if verbose and self.tp.rank == 0:
                 print(f"[graph] decode B={B} captured in {time.time() - t0:.1f}s", flush=True)
@@ -503,9 +633,14 @@ class RWKV7TP(nn.Module):
         rec = {"wkv": [], "att_in": [], "ffn_in": []}
         tapped = {}
         fns = next(iter(self._compiled.values()), None) or [(ly.part_att, ly.part_ffn) for ly in self.layers]
+        cnt = self._log_begin(B, T) if self.log_cap else None      # delta log: the T tokens go to the log, uncommitted
         for i, (fa, ff) in enumerate(fns):
-            x, out, v_first, _, _, xln, ins = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], want_rec=True)
-            rec["wkv"].append(ins)
+            if cnt is None:
+                x, out, v_first, _, _, xln, ins = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], want_rec=True)
+                rec["wkv"].append(ins)
+            else:
+                x, out, v_first, _, _, xln, ins = fa(x, v_first, self.wkv[i, :B], self.att_shift[i, :B], want_rec=True,
+                                                     lazy=self._log_rows(i, B, cnt))
             self.tp.all_reduce(out)
             x, fo, _, xx = ff(x, out, self.ffn_shift[i, :B])
             self.tp.all_reduce(fo)
@@ -523,6 +658,8 @@ class RWKV7TP(nn.Module):
         written back in place (kernels/wkv7.wkv7_replay); token shifts are the recorded inputs at n-1."""
         n = n.to(self.device).long()
         Hl, N = self.Hl, self.N
+        if self.log_cap:                        # delta log: the verify's tokens are in the log; n of them now count
+            self.nlog[0, :B] += n
         for i, ins in enumerate(rec["wkv"]):
             wkv7_replay(*(t[:B] for t in ins), self.wkv[i, :B], n, Hl, N)
         idx = (n - 1).view(1, B, 1, 1).expand(self.L, B, 1, self.C)

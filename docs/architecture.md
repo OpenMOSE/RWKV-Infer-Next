@@ -542,8 +542,9 @@ interleaved with decode.
   `specg.pick` finds a graph and no row has `top_k > PREFILTER`, else eager. The eager spec step has no penalty
   state, so a batch with a presence or frequency penalty and no fitting graph is plain. Otherwise it is plain:
   `logits, H = call("decode", ids, B, limit)`, then `Sampler(logits, params, slots=[0..B))`. With MTP loaded,
-  `pool.plain_step(B, H, ids)` also commits `(H_prev, token)` to the drafter, so its state stays current even on
-  plain steps.
+  `pool.plain_step(B, H)` keeps the pending drafter input (`H := H_new`) and marks the rows stale; it does no
+  drafter work (as of 2026-12-02: committing every plain step cost about a third of a 48-row step and recompiled
+  the drafter block per batch size). A stale row's next draft starts from an empty window.
 - `_emit(r, t)`: a stop id finishes with `"stop"` and is not emitted. `out >= max_new` finishes with `"length"`.
   A finished row gets `params["_done"] = True`. `_reap` then removes finished rows from `pre`, and fills each
   decode hole at index i from the current last decode row. All moves go into one mirrored `move` call.
@@ -637,7 +638,7 @@ Protocol (`DraftPool`):
 | `commit_rows(slot, rows, toks, start_pos)` | prefill chunks | depth-1 steps for committed pairs (H at q, token at q+1). On the first commit of a long prompt, `pos` jumps to `start_pos` |
 | `draft(B, t, K)` → (B, K) | spec step | `chain`: commit `(H[b], t[b])`, then K−1 more depths. The pending token's own depth-1 output gives draft 1 |
 | `accept(B, Hs, drafts, j)` / `accept_graph` | after verify | commit the first `j[b]` drafts' depth-1 steps using the verify hiddens `Hs[:, :K]`. `H[b] := Hs[b, j[b]]` |
-| `plain_step(B, H_new, t_prev)` | plain decode step | commit `(H[b], t_prev[b])`, `H := H_new` |
+| `plain_step(B, H_new)` | plain decode step | `H := H_new`, rows marked stale (window emptied before their next draft); nothing is committed |
 | `move`, `snapshot/restore` | slot moves / graph capture | |
 
 ### 5.3 How prefill feeds the drafter (`Scheduler._prefill_step`)
@@ -887,7 +888,7 @@ All keys are `RWKV_<NAME>` (`config.SCHEMA`). "Restart" means the key reaches th
 | `TP` | int | 1 | yes | ranks/GPUs. Must divide the head count and `dim_ffn` |
 | `DEVICES` | str | `""` | yes | GPU index per rank, e.g. `0,1`. Empty: `0..TP-1` |
 | `MAX_BATCH` | int | 32 | yes | slot pool size S (concurrent sequences) |
-| `GRAPH_BATCH_SIZES` | str | `1,2,4,8,16,32` | yes | decode/spec graph sizes (clipped to `MAX_BATCH`); other sizes round up |
+| `GRAPH_BATCH_SIZES` | str | `auto` | yes | decode/spec graph sizes (clipped to `MAX_BATCH`); other sizes round up |
 | `COMPILE` | bool | true | yes | torch.compile the layer halves and the drafter block |
 | `PREFILL_CHUNK` | int | 2048 | yes | prefill tokens per pass when nothing is decoding |
 | `PREFILL_CHUNK_BUSY` | int | 512 | yes | cap per pass while rows are decoding |
@@ -947,6 +948,33 @@ Environment variables outside the schema:
 | `tools/test_client.py` | running server | OpenAI-client end-to-end: models, chat (stream/non-stream), thinking switches and order, tool calls (stream, round trip, parallel, `tool_choice` none/named), multi-turn with reasoning history, stop/length, raw completions, disconnect then OK, concurrency, error codes. Model-behaviour checks (`no_tool_needed`, `system_prompt`) are reported as WARN |
 | `tools/test_hub.py [--repo-dir <local copy of a sidecar repository>]` | nothing (no network) | Hugging Face resolution: repository-id parsing, model names, sidecar matching by `hf_base` and by folder name, only the matching folder fetched, offline / missing index → MTP off |
 | `tools/export_mtp.py` | CPU | not a test: packages a sidecar into `<model>/mtp/{mtp.safetensors, mtp.json}`, checks width and `fuse_layers` against the model, and records `n_layer`/`n_embd`/`base_model` |
+
+---
+
+## 8a. Changes of 2026-12-02 (FP8, large batches)
+
+These are described here in one place; the sections above still describe the engine as of 2026-11-08 where they
+do not say otherwise.
+
+| Area | Change | Where |
+|---|---|---|
+| Quantisation | `QUANT=fp8`: E4M3 bytes + one power-of-two scale per output column; head and embedding (per row) FP8 too; the LoRA projections stay bf16, the drafter stays int6 | `kernels/fp8_gemm.py` (`quantize_fp8`, `_wf8a16`, `plan_fp8`), `model.QW`, `RWKV7TP.load_embedding` |
+| Native FP8 GEMM | from `FP8_NATIVE` rows on (auto: above 64), `QW.forward` calls cuBLASLt's E4M3 x E4M3 -> bf16 GEMM through ctypes (PyTorch's loaded library and current stream, so it is captured into CUDA graphs). Activations are encoded per row in 1 or 2 FP8 terms (`_encode`), the GEMM's rows are summed and scaled in one pass (`_combine`). Candidate algorithms are timed once per shape; shapes cuBLASLt has no kernel for fall back to the Triton kernel | `kernels/fp8_native.py` |
+| Decode step | the WKV state is advanced in place (`wkv7_step`, a `triton_op` with `mutates_args`): the functional update read and wrote the state in the kernel and again when copying it into the pool. 8B cxa07X at 64 rows: 40.6 -> 31.1 ms | `kernels/wkv7.py`, `Layer.part_att(inplace=True)`, `forward_decode` |
+| State storage | `STATE_DTYPE=bf16` stores the WKV state in bf16 (the kernel computes in fp32); the new state of a functional call has the incoming state's dtype | `alloc_slots(state_dtype)`, `kernels/wkv7.py` |
+| Delta log | `STATE_LOG = N > 0`: per row and layer the (w, k, v, a, b) of the last tokens are kept (`log`, 5 x (L, S, N, Cl) bf16; `nlog (1, S)` lengths). `_log_begin(B, T)` merges the rows whose log cannot take T more tokens (`wkv7_merge`: the recurrence over the log, in place; rows that are not due touch no memory) and returns the lengths; `wkv7_lazy` computes the outputs from the state (read only) and the log by the chain `x <- d x + a (b . x)` and appends the step's tokens. Decode then sets `nlog += 1`; a verify leaves it, and `rollback` is `nlog += n` (no replay). `forward_prefill` flushes a continued row that has a log (the engine never does that: prefill rows have none). N is raised to at least 2 (K_max + 1) | `kernels/wkv7.py` (`_wkv7_lazy`, `_wkv7_merge`), `RWKV7TP._log_begin`, `flush_state`, `part_att(lazy=...)`, `rollback` |
+| Start-up memory | graph capture no longer saves and restores the state it dirties (a second pool for the largest batch size): the rows are zeroed, since no row is live at start-up (`keep_state=False`) | `capture_decode`, `SpecGraphs.capture` |
+| Slot moves | `move_slots` copies layer by layer: the one-shot gather of every layer of the moved rows ran out of memory when many rows finished in one step | `RWKV7TP.move_slots` |
+| Prefill / decode rows | `PREFILL_BATCH = P` adds P slots above the `MAX_BATCH` decode slots. Prompts are prefilled there while the decode batch is full; a finished one has its first token sampled and sent, then waits ("parked") until `_promote` moves it into a freed decode slot. `P = 0` keeps the shared pool. `PREFILL_INTERVAL_MS` spaces prefill passes while rows decode | `Scheduler._admit`, `_promote`, `_prefill_step` |
+| Graph sizes | `GRAPH_BATCH_SIZES=auto`: 1, 2, 4, ..., 32, then 48, 64, 96, 128, ... and `MAX_BATCH` ; `all`: every size 1..`MAX_BATCH`, captured largest first | `engine.graph_sizes` |
+| Replicas | `REPLICAS` groups of TP ranks, each with its own queues, command channel and scheduler; `submit` picks the group with the fewest open requests; `/api/status` adds the groups' counts and rates | `server._Group`, `EngineManager` |
+| Drafter | prefill commits use the uncompiled block (the compiled one is specialised per row count: a new prompt length meant seconds of compilation); plain steps do no drafter work (§5.2) | `MTPDrafter.commit(compiled=False)`, `DraftPool.plain_step` |
+| int8 kernels (bug fix) | autotune configs whose K tile spans more than one scale group are pruned (`_prune_group`). The split-K kernel's `BLOCK_K = 256` configs at `GROUP_K = 128` gave products off by 15-40% wherever the autotuner picked one (28 of 110 tested shapes; e.g. K = N = 2560 at 64 rows) | `kernels/int8_gemm.py` |
+| Stats | `/api/status.stats`: `parked`, `decode_slots`, `prefill_slots`, `busy_decode`, `busy_prefill` (fractions of time), `prefill_passes_s` | `Scheduler.run` |
+
+New settings: `FP8_NATIVE`, `FP8_ACT_TERMS`, `REPLICAS`, `PREFILL_BATCH`, `STATE_DTYPE`, `STATE_LOG`, `PREFILL_INTERVAL_MS`
+(all restart keys; `config.SCHEMA` has the help texts). New tools: `tools/test_fp8.py`, `tools/eval_quality.py`,
+`tools/bench_server.py`. Measurements: README, section FP8.
 
 ---
 

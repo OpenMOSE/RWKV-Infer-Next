@@ -18,8 +18,11 @@ batching on CUDA graphs, int6 weights and MTP speculative decoding, behind an Op
 - **Tool calls**: OpenAI `tools` / `tool_choice`, `tool_calls` in responses (streamed too), `role: tool` results, parallel calls.
 - **Tensor parallel**: time-mix split by heads, channel-mix by FFN columns, two all-reduces per layer.
 - **Continuous batching**: a slot pool of recurrent states, chunked prefill interleaved with decoding, one CUDA graph replay per decode step.
-- **Quantisation**: int6 (default), int8 or bf16, weight-only. Quantised block by block on the GPU, so the bf16 model never has to fit.
+- **Quantisation**: int6 (default), int8, fp8 or bf16, weight-only. Quantised block by block on the GPU, so the bf16 model never has to fit.
   Under int6 / int8 the head is int8 and the embedding table per-row int8; the LoRA projections stay bf16.
+  fp8 stores E4M3 bytes and, for many rows, uses the GPU's native FP8 GEMM. See [FP8](#fp8).
+- **Replicas**: `REPLICAS` independent copies of the model, one per GPU (or per TP group), behind one API.
+- **Separate prefill and decode batches**: `PREFILL_BATCH` extra rows where prompts are prefilled while the decode batch is full.
 - **MTP speculative decoding**: optional sidecar; the whole speculative step is one CUDA graph per GPU. The output distribution is unchanged.
 - **WebUI**: chat (conversations, search, export/import, edit & resend, regenerate, collapsible reasoning, presets) and a
   settings / status page that edits `.env` and restarts the engine.
@@ -44,7 +47,9 @@ python -m rwkv_next --stop               # stop the server started from this dir
 |---|---|
 | `--model` | a Hugging Face repository id (`org/name`, optionally `@revision`) or a local folder / file |
 | `--tp`, `--devices` | the number of GPUs, and which ones |
-| `--quant` | `int6` (default), `int8`, `bf16` |
+| `--quant` | `int6` (default), `int8`, `fp8`, `bf16` |
+| `--replicas` | independent copies of the model, each on its own `--tp` GPUs |
+| `--prefill-batch`, `--state-dtype`, `--state-log` | rows reserved for prefill; how the WKV state is stored (`fp32`, `bf16`); delta log length (tokens) |
 | `--mtp` | `auto` (default), `off`, or a path / repository |
 | `--mtp-force` | use a sidecar trained for another model: the closest one of the same width (for new releases of a 7B / 13B model without their own sidecar) |
 | `--host`, `--port`, `--max-batch` | |
@@ -98,9 +103,9 @@ server process is restarted, the others immediately.
 
 | Group | Keys |
 |---|---|
-| Model | `MODEL_PATH`, `MODEL_NAME`, `QUANT` (int6 / int8 / bf16), `INT6_KEEP_INT8` (att / ffn), `QUANT_GROUP_K` |
-| Parallelism | `TP`, `DEVICES` |
-| Engine | `MAX_BATCH`, `GRAPH_BATCH_SIZES`, `COMPILE`, `PREFILL_CHUNK`, `PREFILL_CHUNK_BUSY`, `MAX_PROMPT_TOKENS` |
+| Model | `MODEL_PATH`, `MODEL_NAME`, `QUANT` (int6 / int8 / fp8 / bf16), `INT6_KEEP_INT8` (att / ffn), `QUANT_GROUP_K`, `FP8_NATIVE` (auto / rows / off), `FP8_ACT_TERMS` (2 / 1) |
+| Parallelism | `TP`, `REPLICAS`, `DEVICES` |
+| Engine | `MAX_BATCH` (decode rows), `PREFILL_BATCH` (prefill rows), `STATE_DTYPE` (fp32 / bf16), `STATE_LOG` (delta log tokens, 0 = off), `GRAPH_BATCH_SIZES` (list with ranges, `auto` or `all`), `COMPILE`, `PREFILL_CHUNK`, `PREFILL_CHUNK_BUSY`, `PREFILL_INTERVAL_MS`, `MAX_PROMPT_TOKENS` |
 | MTP | `MTP_PATH` (`auto` / path / HF repo / empty or `off`), `MTP_REPO` (sidecar repository for `auto`, default `OpenMOSE/RWKV7-MTP-Exp`), `MTP_FORCE` (use the closest sidecar of another model), `MTP_K` (drafts by batch size, e.g. `4:3,16:2,0:0`), `MTP_DRAFT_VOCAB` |
 | Chat | `CHAT_TEMPLATE` (`auto` / `builtin` / path), `THINKING_DEFAULT`, `REASONING_FORMAT` (separate / inline), `SYSTEM_PROMPT`, `STOP` |
 | Sampling defaults | `TEMPERATURE`, `TOP_P`, `TOP_K`, `MIN_P`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `PENALTY_DECAY`, `MAX_TOKENS` |
@@ -188,6 +193,98 @@ Single stream by K: 1 → 56–59 tok/s, 2 → 54–55, 3 → 56–64, 4 → 46.
 M = 1), so on ROCm the reduction form is used up to M = 4 (20 ms at M = 2, 24 ms at M = 4);
 `RWKV_INT6_RED_MAX_M` overrides the threshold (1 on CUDA).
 
+## FP8
+
+`QUANT=fp8` stores every large matrix as E4M3 bytes (`torch.float8_e4m3fn` encoding) with one power-of-two scale per
+output column: 1.00 byte per weight. An FP8 checkpoint is stored exactly (subnormals aside). Two kernels read it:
+
+- **few rows** (single stream, small batches: the step is weight-bandwidth bound): `kernels/fp8_gemm.py`, a Triton
+  kernel that decodes the bytes in registers and multiplies in bf16. Activations stay bf16.
+- **many rows** (large decode batches, prefill: compute bound): `kernels/fp8_native.py`, cuBLASLt's native
+  E4M3 x E4M3 tensor-core GEMM. It needs the activations in FP8 too. With `FP8_ACT_TERMS=2` (default) each bf16
+  activation is split into two FP8 values, which holds it exactly; `1` uses one value, faster and less accurate.
+  `FP8_NATIVE=auto` switches above 64 rows. Needs a GPU and CUDA with FP8 GEMM kernels (checked
+  at start; without them the Triton kernel is used throughout).
+
+Measured on RTX 5080 16 GB, llm-jp-4.1-8b-thinking-cxa07X-RWKV, 2026-12-02.
+
+Quality against bf16 (teacher-forced decoding of 8 x 1024 tokens of Japanese / English text, `tools/eval_quality.py`):
+
+| | weights | KL(bf16 ‖ q) | top-1 agreement | ΔCE |
+|---|---|---|---|---|
+| int8 | 9.38 GB | 0.0018 | 97.9% | −0.000 |
+| int6 | 7.53 GB | 0.0083 | 95.4% | +0.006 |
+| fp8, bf16 activations | 9.15 GB | 0.0145 | 93.6% | +0.004 |
+| fp8, native GEMM, 2 activation terms | 9.15 GB | 0.0149 | 93.4% | +0.005 |
+| fp8, native GEMM, 1 activation term | 9.15 GB | 0.0234 | 91.4% | +0.011 |
+
+E4M3 has 3 mantissa bits, so its error is 2.6% of each weight; int8 with group scales is closer to bf16 at the same
+size, and int6 is closer at 82% of the size. What fp8 adds is the native GEMM for many rows.
+
+Decode step, one GPU, `tools/test_tp.py --bench` (ms per step / tokens per second by batch size; fp32 state unless noted):
+
+| rows | 1 | 16 | 32 | 64 | 128 (bf16 state) |
+|---|---|---|---|---|---|
+| int8 | 11.8 / 85 | 19.5 / 819 | 26.9 / 1188 | 50.7 / 1261 | — |
+| int6 | 10.2 / 98 | 14.7 / 1091 | 21.8 / 1465 | 38.1 / 1679 | — |
+| fp8 | 11.3 / 88 | 13.4 / 1195 | 17.1 / 1877 | 25.7 / 2489 | 30.6 / 4182 (native, 2 terms); 28.5 / 4488 (1 term) |
+
+The int8 and int6 rows were measured before the in-place state update below (it took fp8 at 64 rows from 40.6 to
+31.1 ms; the rest of fp8's gain is its kernel), so they are not a like-for-like comparison at large batch sizes.
+
+Prefill, one GPU, one prompt of 1024 tokens: 4,342 tok/s with the Triton kernel, 6,306 with the native GEMM
+(2 terms), 8,280 (1 term).
+
+Server, two GPUs as two replicas (`QUANT=fp8 REPLICAS=2 MAX_BATCH=48 PREFILL_BATCH=8 GRAPH_BATCH_SIZES=auto
+PREFILL_CHUNK=1024 PREFILL_CHUNK_BUSY=1024`, MTP on, sampled, prompts of ~100 tokens, 200 new tokens,
+`tools/bench_server.py`):
+
+| concurrent requests | 1 | 8 | 32 | 96 | 128 |
+|---|---|---|---|---|---|
+| total tok/s | 130 | 841 | 1824 | 2885 | 2932 |
+| time to first token, median | 0.06 s | 0.07 s | 0.09 s | 0.19 s | 0.98 s |
+
+15.0 GB of each 16 GB GPU is used at 48 + 8 rows; 56 + 8 rows ran out of memory under load.
+
+**What limits the batch size**: this model's WKV state is 68.6 MB per row (32 layers x 32 heads x 128 x 128 fp32),
+and every decode step reads and writes all of it. `STATE_DTYPE=bf16` halves that (twice the rows, less traffic), but
+the state is then rounded once per token and the error builds up with the context: KL against the fp32 state 0.0018
+over 1024 tokens, 0.0087 over 4096 (0.0167 in the last quarter). fp32 is the default.
+
+**Delta log** (`STATE_LOG=8`, after the DeltaLog of BlinkDL's Albatross): the last tokens' state updates are kept
+in a per-row log, a step reads the state and the log, and a row's state is rewritten only when its log is full. That
+is less state traffic per step, a rollback of a speculative step that costs nothing, and a bf16 state that is rounded
+once per 8 tokens instead of every token. The log costs 10.5 MB per row here.
+
+| 2 x 4096 tokens against bf16, fp8 weights | state MB / row | KL | KL, last quarter | top-1 |
+|---|---|---|---|---|
+| fp32 state | 68.6 | 0.0110 | 0.0109 | 94.3% |
+| bf16 state | 35.0 | 0.0183 | 0.0256 | 93.3% |
+| bf16 state, `STATE_LOG=8` | 45.5 | 0.0111 | 0.0109 | 94.2% |
+
+| decode, one GPU, ms per step / tok/s | 16 rows | 32 | 64 | 96 | 112 |
+|---|---|---|---|---|---|
+| fp32 state | 13.4 / 1195 | 17.1 / 1871 | 25.7 / 2493 | — | — |
+| fp32 state, `STATE_LOG=8` | 13.6 / 1181 | 16.5 / 1942 | 23.6 / 2712 | — | — |
+| bf16 state, `STATE_LOG=8` | 12.7 / 1257 | 15.0 / 2133 | 20.6 / 3102 | 25.3 / 3788 | 27.6 / 4053 |
+
+So the delta log by itself is worth 8% at 64 rows (and costs 1% at 16); what it mainly buys is a bf16 state without
+the drift, i.e. more rows on the same GPU. Server with `STATE_DTYPE=bf16 STATE_LOG=8 MAX_BATCH=72 PREFILL_BATCH=8`
+(two replicas, otherwise as above; 15.2 GB per GPU, 88 + 8 rows did not fit):
+
+| concurrent requests | 1 | 8 | 32 | 96 | 144 | 192 |
+|---|---|---|---|---|---|---|
+| total tok/s | 127 | 827 | 1841 | 3176 | 3706 | 3652 |
+| time to first token, median | 0.07 s | 0.09 s | 0.10 s | 0.19 s | 0.25 s | 1.29 s |
+
+With MTP at 1 to 16 rows the delta log changed nothing measurable (single stream 138 -> 142 tok/s per request): those
+steps are bound by the GEMMs and the drafter, not by the state. Speculating at 32 rows (`MTP_K=4:3,32:2,0:0`) was
+slower than not (1,039 against 1,293 tok/s on one GPU).
+
+**Two GPUs without a fast interconnect**: two replicas serve about twice the batch throughput of `TP=2` (decode at
+64 rows per GPU: 2 x 2,489 tok/s against 2,248 for TP2 at 64 rows and 2,741 at 192). TP is for models that need more
+than one GPU and for single-stream speed (105 against 84 tok/s, both measured before the split-K change).
+
 ## Architecture
 
 Details: [docs/architecture.md](docs/architecture.md)
@@ -224,7 +321,10 @@ ranks 1..N-1 (model shards)
 ## Tests
 
 ```bash
-python tools/test_wkv7.py                                   # WKV kernel vs an fp64 reference (plain, varlen, compiled, rollback replay)
+python tools/test_wkv7.py                                   # WKV kernel vs an fp64 reference (plain, varlen, compiled, rollback replay, in-place step)
+python tools/test_fp8.py [--bench]                          # FP8 format, Triton kernel, native cuBLASLt GEMM (no model needed)
+python tools/eval_quality.py --ckpt <model> --ref bf16:tp2 --configs fp8,int8,int6   # CE / KL / top-1 vs a reference config, by decoding
+python tools/bench_server.py --c 1,8,32,96                  # throughput and time to first token of a running server under load
 python tools/test_template.py --model <model folder>         # template == transformers (text + token ids), output parser (streamed)
 python tools/test_tp.py --ckpt <model> --check               # graphs vs eager, TP2 vs TP1 (+ an external reference with RWKV_REF_HARNESS)
 python tools/test_engine.py --ckpt <model> [--mtp <sidecar> --chat]   # scheduler: batched vs solo, MTP vs plain
